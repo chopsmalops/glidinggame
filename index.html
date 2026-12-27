@@ -3385,5 +3385,582 @@
       updateContactShadow();
     });
   </script>
+<!-- ==================== APPEND-ONLY TIME-OF-DAY, WEATHER & CROSSWIND PATCH ==================== -->
+  <style>
+    /* Fallback dock if Camera patch is not installed */
+    #wx-fallback-dock { position: fixed; top: 14px; right: 16px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; z-index: 20; font-family: system-ui, -apple-system, sans-serif; }
+    .wx-pill { display: inline-flex; align-items: center; gap: 6px; background: rgba(15, 28, 46, 0.56); color: #fff; border: 1px solid rgba(255,255,255,0.16); padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: 0.3px; cursor: pointer; backdrop-filter: blur(4px); transition: background 0.15s, border-color 0.15s, transform 0.1s; font-family: system-ui, -apple-system, sans-serif; }
+    .wx-pill:hover { background: rgba(25, 48, 76, 0.78); border-color: rgba(255, 224, 130, 0.55); }
+    .wx-pill:active { transform: scale(0.97); }
+    .wx-pill b { color: #ffe082; font-weight: 700; }
+    .wx-pill.wind-pill { cursor: default; pointer-events: none; opacity: 0.92; font-size: 11px; padding: 5px 10px; }
+    .wx-swatch { width: 8px; height: 8px; border-radius: 50%; background: #6bb7eb; box-shadow: 0 0 8px currentColor; }
+    #wx-wind-arrow { display: inline-block; font-size: 13px; line-height: 1; color: #38e8ff; transition: transform 0.08s linear; }
+
+    /* Weather toast */
+    #wx-toast { position: fixed; top: 148px; left: 50%; transform: translateX(-50%) translateY(-6px); background: rgba(15, 28, 46, 0.78); color: #ffe082; font-size: 13px; font-weight: 600; padding: 6px 14px; border-radius: 999px; opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s; backdrop-filter: blur(4px); z-index: 26; }
+    #wx-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+
+  <script type="module">
+    const app = window.GLIDER_APP;
+    if (!app) throw new Error('GLIDER_APP not found.');
+    const THREE = app.three.THREE;
+
+    // ==================== 5 ATMOSPHERIC PRESETS ====================
+    // Default starts at index 1 (Noon) to match Scenic patch seamlessly on boot.
+    // Pressing [T] cycles: Noon -> Golden Hour -> Twilight -> Storm -> Dawn -> Noon
+    const PRESETS = [
+      {
+        id: 'DAWN', name: 'Dawn', swatch: '#ffab91',
+        sunDir: new THREE.Vector3(-0.78, 0.20, -0.59).normalize(),
+        zenith: 0x264478, mid: 0x7b7fa8, horizon: 0xffb38a, nadir: 0x7d6b85, sunCol: 0xffcfa3,
+        fogCol: 0xebb19b, fogNear: 95, fogFar: 500,
+        hemiSky: 0xffd5c2, hemiGnd: 0x4b4c63, hemiInt: 0.78,
+        sunLightCol: 0xffb88c, sunInt: 1.08, rimCol: 0x89a8e0, rimInt: 0.32,
+        cloudTop: 0xffdec9, cloudLow: 0x9987a3, cloudPuff: 0xffe2d1,
+        stars: 0.35, rain: 0.0, storm: 0.0, darkness: 0.25,
+        windX: 3.4, windZ: -1.8, gustAmp: 1.6
+      },
+      {
+        id: 'NOON', name: 'Noon', swatch: '#6bb7eb',
+        sunDir: new THREE.Vector3(0.54, 0.56, 0.63).normalize(),
+        zenith: 0x1f6fc4, mid: 0x6bb7eb, horizon: 0xdcf1ff, nadir: 0x9ec9e6, sunCol: 0xfff6d6,
+        fogCol: 0xbfe4f7, fogNear: 115, fogFar: 560,
+        hemiSky: 0xdff4ff, hemiGnd: 0x5c7c58, hemiInt: 0.92,
+        sunLightCol: 0xfff5dc, sunInt: 1.30, rimCol: 0x9ad8ff, rimInt: 0.35,
+        cloudTop: 0xf8fcff, cloudLow: 0xc2dcf0, cloudPuff: 0xffffff,
+        stars: 0.0, rain: 0.0, storm: 0.0, darkness: 0.0,
+        windX: 1.5, windZ: 0.8, gustAmp: 0.9
+      },
+      {
+        id: 'GOLDEN', name: 'Golden Hour', swatch: '#ffb74d',
+        sunDir: new THREE.Vector3(0.84, 0.16, 0.52).normalize(),
+        zenith: 0x2a457a, mid: 0xc9735b, horizon: 0xffae52, nadir: 0x8a585e, sunCol: 0xffd17a,
+        fogCol: 0xf0a66e, fogNear: 95, fogFar: 490,
+        hemiSky: 0xffcfa0, hemiGnd: 0x594240, hemiInt: 0.80,
+        sunLightCol: 0xff9e4a, sunInt: 1.35, rimCol: 0x8ea2d6, rimInt: 0.34,
+        cloudTop: 0xffd8a8, cloudLow: 0x9c6e78, cloudPuff: 0xffd7b0,
+        stars: 0.12, rain: 0.0, storm: 0.0, darkness: 0.22,
+        windX: -3.2, windZ: 2.2, gustAmp: 1.8
+      },
+      {
+        id: 'TWILIGHT', name: 'Twilight', swatch: '#9575cd',
+        sunDir: new THREE.Vector3(0.62, 0.34, -0.71).normalize(), // cool moon elevation
+        zenith: 0x090f26, mid: 0x1e2c59, horizon: 0x5c4a78, nadir: 0x161d38, sunCol: 0xbcd4ff,
+        fogCol: 0x2a3357, fogNear: 80, fogFar: 440,
+        hemiSky: 0x6f86c7, hemiGnd: 0x22263b, hemiInt: 0.62,
+        sunLightCol: 0xaac6ff, sunInt: 0.68, rimCol: 0x7a5ea8, rimInt: 0.36,
+        cloudTop: 0x5e6c99, cloudLow: 0x222a47, cloudPuff: 0x7584b3,
+        stars: 1.0, rain: 0.0, storm: 0.0, darkness: 0.85,
+        windX: -2.0, windZ: -2.6, gustAmp: 1.2
+      },
+      {
+        id: 'STORM', name: 'Storm', swatch: '#607d8b',
+        sunDir: new THREE.Vector3(-0.35, 0.48, 0.80).normalize(),
+        zenith: 0x18212b, mid: 0x2d3b48, horizon: 0x546573, nadir: 0x222b33, sunCol: 0xaec2d1,
+        fogCol: 0x41505c, fogNear: 55, fogFar: 330,
+        hemiSky: 0x7d92a3, hemiGnd: 0x273036, hemiInt: 0.66,
+        sunLightCol: 0xbfd4e6, sunInt: 0.56, rimCol: 0x6c8ca3, rimInt: 0.32,
+        cloudTop: 0x5c6d7a, cloudLow: 0x28333d, cloudPuff: 0x687a87,
+        stars: 0.0, rain: 1.0, storm: 1.0, darkness: 0.72,
+        windX: 7.4, windZ: 4.2, gustAmp: 4.8
+      }
+    ];
+
+    // ==================== STATE & DISCOVERED SCENE REFS ====================
+    const wx = {
+      index: 1, // Noon
+      muted: false,
+      audioCtx: null,
+      toastTimer: 0,
+      // Current smoothly interpolated values
+      sunDir: PRESETS[1].sunDir.clone(),
+      zenith: new THREE.Color(PRESETS[1].zenith),
+      mid: new THREE.Color(PRESETS[1].mid),
+      horizon: new THREE.Color(PRESETS[1].horizon),
+      nadir: new THREE.Color(PRESETS[1].nadir),
+      sunCol: new THREE.Color(PRESETS[1].sunCol),
+      fogCol: new THREE.Color(PRESETS[1].fogCol),
+      fogNear: PRESETS[1].fogNear,
+      fogFar: PRESETS[1].fogFar,
+      hemiSky: new THREE.Color(PRESETS[1].hemiSky),
+      hemiGnd: new THREE.Color(PRESETS[1].hemiGnd),
+      hemiInt: PRESETS[1].hemiInt,
+      sunLightCol: new THREE.Color(PRESETS[1].sunLightCol),
+      sunInt: PRESETS[1].sunInt,
+      rimCol: new THREE.Color(PRESETS[1].rimCol),
+      rimInt: PRESETS[1].rimInt,
+      cloudTop: new THREE.Color(PRESETS[1].cloudTop),
+      cloudLow: new THREE.Color(PRESETS[1].cloudLow),
+      cloudPuff: new THREE.Color(PRESETS[1].cloudPuff),
+      stars: 0,
+      rain: 0,
+      storm: 0,
+      darkness: 0,
+      windX: PRESETS[1].windX,
+      windZ: PRESETS[1].windZ,
+      gustAmp: PRESETS[1].gustAmp,
+      // Live gust + lightning state
+      curWindX: 0,
+      curWindZ: 0,
+      lightning: 0,
+      nextLightning: 4.5,
+      // Scene handles discovered in afterInit
+      refs: {
+        hemi: null,
+        sun: null,
+        rim: null,
+        skyUniforms: null,
+        cloudUniforms: null,
+        cloudMeshes: [],
+        starField: null,
+        rainLines: null,
+        rainMat: null,
+        rainSeeds: null,
+        flashLight: null
+      },
+      ui: {}
+    };
+
+    const _cTmp = new THREE.Color();
+    const _flashColor = new THREE.Color(0xdceeff);
+
+    // ==================== PROCEDURAL THUNDER (WEB AUDIO) ====================
+    function playThunder(intensity = 0.6) {
+      if (wx.muted) return;
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        if (!wx.audioCtx) wx.audioCtx = new AC();
+        if (wx.audioCtx.state === 'suspended') return; // respect browser gesture policy
+
+        const ctx = wx.audioCtx;
+        const dur = 1.9 + Math.random() * 1.4;
+        const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        let prev = 0;
+        for (let i = 0; i < data.length; i++) {
+          const white = Math.random() * 2 - 1;
+          prev = (prev + 0.04 * white) / 1.04; // deep brown-noise rumble
+          const env = Math.pow(1 - i / data.length, 1.6);
+          data[i] = prev * 4.5 * env;
+        }
+
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(140 + intensity * 120, ctx.currentTime);
+        lp.frequency.exponentialRampToValueAtTime(42, ctx.currentTime + dur);
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.001, ctx.currentTime);
+        gain.gain.linearRampToValueAtTime(0.24 * intensity, ctx.currentTime + 0.09);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
+
+        src.connect(lp).connect(gain).connect(ctx.destination);
+        src.start();
+      } catch (_) {}
+    }
+
+    function unlockThunderAudio() {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!wx.audioCtx) wx.audioCtx = new AC();
+      if (wx.audioCtx.state === 'suspended') wx.audioCtx.resume().catch(() => {});
+    }
+
+    // ==================== SCENE DISCOVERY & FX BUILDERS ====================
+    function discoverSceneObjects(scene) {
+      const dirLights = [];
+      scene.traverse((obj) => {
+        if (obj.isHemisphereLight && !wx.refs.hemi) wx.refs.hemi = obj;
+        if (obj.isDirectionalLight) dirLights.push(obj);
+
+        if (obj.isMesh && obj.material?.isShaderMaterial && obj.material.uniforms) {
+          const u = obj.material.uniforms;
+          if (u.uZenithColor && u.uHorizonColor && u.uSunDir) {
+            wx.refs.skyUniforms = u;
+          } else if (u.uTopColor && u.uLowColor && u.uFogColor) {
+            wx.refs.cloudUniforms = u;
+          }
+        }
+
+        if (obj.isInstancedMesh && obj.geometry?.type === 'IcosahedronGeometry' && obj.material?.transparent) {
+          wx.refs.cloudMeshes.push(obj);
+        }
+      });
+
+      if (dirLights.length > 0) wx.refs.sun = dirLights[0];
+      if (dirLights.length > 1) wx.refs.rim = dirLights[1];
+    }
+
+    function buildStarsAndRain(scene) {
+      // 1. Twinkling starfield sphere for Twilight & Dawn
+      const starCount = 480;
+      const sPos = new Float32Array(starCount * 3);
+      for (let i = 0; i < starCount; i++) {
+        const u = Math.random();
+        const v = Math.random();
+        const theta = u * Math.PI * 2;
+        const phi = Math.acos(0.08 + v * 0.92); // upper hemisphere above cloud horizon
+        const r = 700;
+        sPos[i * 3]     = r * Math.sin(phi) * Math.cos(theta);
+        sPos[i * 3 + 1] = r * Math.cos(phi);
+        sPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+      }
+      const sGeo = new THREE.BufferGeometry();
+      sGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+      const sMat = new THREE.PointsMaterial({
+        color: 0xe6f0ff, size: 2.2, sizeAttenuation: false,
+        transparent: true, opacity: 0, depthWrite: false, fog: false
+      });
+      const starField = new THREE.Points(sGeo, sMat);
+      starField.frustumCulled = false;
+      starField.visible = false;
+      scene.add(starField);
+      wx.refs.starField = starField;
+
+      // 2. Slanted storm rain streaks wrapping around glider
+      const dropCount = 260;
+      const rPos = new Float32Array(dropCount * 2 * 3);
+      const rSeeds = new Float32Array(dropCount * 4); // x, y, z, speed
+      const BOX = 72;
+      for (let i = 0; i < dropCount; i++) {
+        rSeeds[i * 4]     = (Math.random() - 0.5) * BOX;
+        rSeeds[i * 4 + 1] = (Math.random() - 0.5) * BOX;
+        rSeeds[i * 4 + 2] = (Math.random() - 0.5) * BOX;
+        rSeeds[i * 4 + 3] = 36 + Math.random() * 18;
+      }
+      const rGeo = new THREE.BufferGeometry();
+      rGeo.setAttribute('position', new THREE.BufferAttribute(rPos, 3));
+      const rMat = new THREE.LineBasicMaterial({
+        color: 0xcbe4f5, transparent: true, opacity: 0, depthWrite: false
+      });
+      const rainLines = new THREE.LineSegments(rGeo, rMat);
+      rainLines.frustumCulled = false;
+      rainLines.visible = false;
+      scene.add(rainLines);
+      wx.refs.rainLines = rainLines;
+      wx.refs.rainMat = rMat;
+      wx.refs.rainSeeds = rSeeds;
+
+      // 3. Dedicated Storm lightning flash light
+      const flash = new THREE.DirectionalLight(0xd9ecff, 0);
+      flash.position.set(-180, 220, -140);
+      scene.add(flash);
+      wx.refs.flashLight = flash;
+    }
+
+    // ==================== UI BUILDER ====================
+    function buildWeatherUI() {
+      let dock = document.getElementById('cam-dock');
+      if (!dock) {
+        dock = document.createElement('div');
+        dock.id = 'wx-fallback-dock';
+        document.body.appendChild(dock);
+      }
+
+      const btn = document.createElement('button');
+      btn.className = 'wx-pill';
+      btn.id = 'btn-wx';
+      btn.title = 'Cycle Time of Day & Weather (T / Shift+T)';
+      btn.innerHTML = `<span class="wx-swatch" id="wx-swatch"></span><span>SKY: <b id="wx-lbl">NOON</b> [T]</span>`;
+      btn.addEventListener('click', (e) => { e.stopPropagation(); cyclePreset(1); });
+
+      const windPill = document.createElement('div');
+      windPill.className = 'wx-pill wind-pill';
+      windPill.innerHTML = `<span id="wx-wind-arrow">↑</span><span>WIND <b id="wx-wind-spd">2</b> m/s</span>`;
+
+      dock.appendChild(btn);
+      dock.appendChild(windPill);
+
+      wx.ui.swatch = document.getElementById('wx-swatch');
+      wx.ui.lbl = document.getElementById('wx-lbl');
+      wx.ui.windArrow = document.getElementById('wx-wind-arrow');
+      wx.ui.windSpd = document.getElementById('wx-wind-spd');
+
+      const hint = document.getElementById('hint');
+      if (hint && !hint.textContent.includes('T Weather')) {
+        hint.textContent += ' · T Weather';
+      }
+
+      const toast = document.createElement('div');
+      toast.id = 'wx-toast';
+      document.body.appendChild(toast);
+      wx.ui.toast = toast;
+    }
+
+    function notify(msg, sec = 2.0) {
+      if (!wx.ui.toast) return;
+      wx.ui.toast.textContent = msg;
+      wx.ui.toast.classList.add('show');
+      wx.toastTimer = sec;
+    }
+
+    function cyclePreset(step = 1) {
+      wx.index = (wx.index + step + PRESETS.length) % PRESETS.length;
+      const p = PRESETS[wx.index];
+      if (wx.ui.lbl) wx.ui.lbl.textContent = p.name.toUpperCase();
+      if (wx.ui.swatch) {
+        wx.ui.swatch.style.background = p.swatch;
+        wx.ui.swatch.style.color = p.swatch;
+      }
+      if (p.id === 'STORM') wx.nextLightning = 1.6 + Math.random() * 2.5;
+      notify(`Atmosphere: ${p.name}`);
+    }
+
+    // ==================== CROSSWIND PHYSICS (ALTITUDE + GUSTS) ====================
+    function isOnIslandSurface(g) {
+      for (const isl of app.state.islands) {
+        const dx = g.position.x - isl.x;
+        const dz = g.position.z - isl.z;
+        if (dx * dx + dz * dz <= (isl.radius + 0.8) * (isl.radius + 0.8)) {
+          if (Math.abs(g.position.y - (isl.topY + 0.55)) < 0.7 && Math.abs(g.velocity.y) < 0.6) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function applyCrosswind(dt) {
+      const st = app.state, g = st.glider;
+      const t = st.elapsed;
+
+      // Altitude multiplier: calmer near the cloud floor, livelier up high
+      const altScale = THREE.MathUtils.clamp(0.7 + (g.position.y - 10) / 85, 0.55, 1.38);
+      const gustX = (Math.sin(t * 0.41) * 0.6 + Math.sin(t * 1.17 + 1.3) * 0.4) * wx.gustAmp;
+      const gustZ = (Math.cos(t * 0.37 + 0.8) * 0.6 + Math.sin(t * 0.93) * 0.4) * wx.gustAmp;
+
+      wx.curWindX = (wx.windX + gustX) * altScale;
+      wx.curWindZ = (wx.windZ + gustZ) * altScale;
+
+      const playing = st.mode === 'PLAYING' || st.mode === '__OVERHAUL__';
+      if (!playing || isOnIslandSurface(g)) return;
+
+      // Gentle aerodynamic crosswind coupling (pushes glider naturally without overriding pilot control)
+      const coupling = 0.28;
+      g.velocity.x += (wx.curWindX - g.velocity.x * 0.04) * coupling * dt;
+      g.velocity.z += (wx.curWindZ - g.velocity.z * 0.04) * coupling * dt;
+
+      // Subtle vertical air pocket turbulence during Storm
+      if (wx.storm > 0.1) {
+        const turbY = (Math.sin(t * 2.9 + g.position.x * 0.04) + Math.cos(t * 4.1 + g.position.z * 0.04)) * 1.65 * wx.storm;
+        g.velocity.y += turbY * dt;
+      }
+    }
+
+    // ==================== ATMOSPHERE & FX SYNC ====================
+    function syncAtmosphere(dt) {
+      const target = PRESETS[wx.index];
+      const k = 1 - Math.exp(-2.2 * dt); // smooth ~1.6s transition
+      const scene = app.three.scene;
+      const cam = app.three.camera;
+      const st = app.state;
+
+      // Lerp colors & scalars
+      wx.sunDir.lerp(target.sunDir, k).normalize();
+      wx.zenith.lerp(_cTmp.setHex(target.zenith), k);
+      wx.mid.lerp(_cTmp.setHex(target.mid), k);
+      wx.horizon.lerp(_cTmp.setHex(target.horizon), k);
+      wx.nadir.lerp(_cTmp.setHex(target.nadir), k);
+      wx.sunCol.lerp(_cTmp.setHex(target.sunCol), k);
+      wx.fogCol.lerp(_cTmp.setHex(target.fogCol), k);
+      wx.fogNear += (target.fogNear - wx.fogNear) * k;
+      wx.fogFar += (target.fogFar - wx.fogFar) * k;
+
+      wx.hemiSky.lerp(_cTmp.setHex(target.hemiSky), k);
+      wx.hemiGnd.lerp(_cTmp.setHex(target.hemiGnd), k);
+      wx.hemiInt += (target.hemiInt - wx.hemiInt) * k;
+      wx.sunLightCol.lerp(_cTmp.setHex(target.sunLightCol), k);
+      wx.sunInt += (target.sunInt - wx.sunInt) * k;
+      wx.rimCol.lerp(_cTmp.setHex(target.rimCol), k);
+      wx.rimInt += (target.rimInt - wx.rimInt) * k;
+
+      wx.cloudTop.lerp(_cTmp.setHex(target.cloudTop), k);
+      wx.cloudLow.lerp(_cTmp.setHex(target.cloudLow), k);
+      wx.cloudPuff.lerp(_cTmp.setHex(target.cloudPuff), k);
+
+      wx.stars += (target.stars - wx.stars) * k;
+      wx.rain += (target.rain - wx.rain) * k;
+      wx.storm += (target.storm - wx.storm) * k;
+      wx.darkness += (target.darkness - wx.darkness) * k;
+      wx.windX += (target.windX - wx.windX) * k;
+      wx.windZ += (target.windZ - wx.windZ) * k;
+      wx.gustAmp += (target.gustAmp - wx.gustAmp) * k;
+
+      // Storm lightning flash envelope
+      if (wx.storm > 0.55) {
+        wx.nextLightning -= dt;
+        if (wx.nextLightning <= 0) {
+          wx.lightning = 0.75 + Math.random() * 0.45;
+          wx.nextLightning = 4.0 + Math.random() * 6.5;
+          if (wx.refs.flashLight) {
+            const ang = Math.random() * Math.PI * 2;
+            wx.refs.flashLight.position.set(Math.cos(ang) * 240, 190, Math.sin(ang) * 240);
+          }
+          const delayMs = 260 + Math.random() * 750;
+          const strength = Math.min(1, wx.lightning);
+          setTimeout(() => playThunder(strength), delayMs);
+        }
+      }
+      wx.lightning = Math.max(0, wx.lightning - dt * 4.4);
+      const flashPulse = wx.lightning > 0
+        ? wx.lightning * (0.65 + 0.35 * Math.sin(st.elapsed * 58))
+        : 0;
+
+      // 1. Apply to Fog & Background
+      if (scene.fog) {
+        scene.fog.color.copy(wx.fogCol).lerp(_flashColor, flashPulse * 0.42);
+        scene.fog.near = wx.fogNear;
+        scene.fog.far = wx.fogFar;
+      }
+      if (scene.background?.isColor) {
+        scene.background.copy(wx.fogCol).lerp(_flashColor, flashPulse * 0.35);
+      }
+
+      // 2. Apply to Scene Lights
+      if (wx.refs.hemi) {
+        wx.refs.hemi.color.copy(wx.hemiSky);
+        wx.refs.hemi.groundColor.copy(wx.hemiGnd);
+        wx.refs.hemi.intensity = wx.hemiInt + flashPulse * 0.45;
+      }
+      if (wx.refs.sun) {
+        wx.refs.sun.position.copy(wx.sunDir).multiplyScalar(220);
+        wx.refs.sun.color.copy(wx.sunLightCol);
+        wx.refs.sun.intensity = wx.sunInt;
+      }
+      if (wx.refs.rim) {
+        wx.refs.rim.color.copy(wx.rimCol);
+        wx.refs.rim.intensity = wx.rimInt;
+      }
+      if (wx.refs.flashLight) {
+        wx.refs.flashLight.intensity = flashPulse * 2.4;
+      }
+
+      // 3. Apply to Scenic Sky Dome Shader
+      const skyU = wx.refs.skyUniforms;
+      if (skyU) {
+        skyU.uSunDir.value.copy(wx.sunDir);
+        skyU.uZenithColor.value.copy(wx.zenith).lerp(_flashColor, flashPulse * 0.25);
+        skyU.uMidColor.value.copy(wx.mid).lerp(_flashColor, flashPulse * 0.35);
+        skyU.uHorizonColor.value.copy(wx.horizon).lerp(_flashColor, flashPulse * 0.5);
+        skyU.uNadirColor.value.copy(wx.nadir);
+        skyU.uSunColor.value.copy(wx.sunCol);
+      }
+
+      // 4. Apply to Scenic Cloud Sea Shader & Instanced Clouds
+      const cldU = wx.refs.cloudUniforms;
+      if (cldU) {
+        cldU.uTopColor.value.copy(wx.cloudTop).lerp(_flashColor, flashPulse * 0.35);
+        cldU.uLowColor.value.copy(wx.cloudLow).lerp(_flashColor, flashPulse * 0.2);
+        cldU.uFogColor.value.copy(wx.fogCol).lerp(_flashColor, flashPulse * 0.42);
+      }
+      for (let i = 0; i < wx.refs.cloudMeshes.length; i++) {
+        wx.refs.cloudMeshes[i].material.color.copy(wx.cloudPuff).lerp(_flashColor, flashPulse * 0.3);
+      }
+
+      // 5. Boost Beacon Beams subtly in Twilight & Storm so islands pop in low light
+      for (let i = 0; i < st.islands.length; i++) {
+        const isl = st.islands[i];
+        const beam = isl.beaconObj?.userData?.beam;
+        if (beam?.material) {
+          const baseOp = isl.beaconActivated ? 0.48 : 0.32;
+          beam.material.opacity = baseOp + wx.darkness * 0.22;
+        }
+      }
+
+      // 6. Starfield Dome
+      if (wx.refs.starField && cam) {
+        wx.refs.starField.position.copy(cam.position);
+        wx.refs.starField.visible = wx.stars > 0.02;
+        if (wx.refs.starField.visible) {
+          wx.refs.starField.material.opacity = wx.stars * (0.85 + 0.15 * Math.sin(st.elapsed * 2.1));
+        }
+      }
+
+      // 7. Slanted Storm Rain Streaks
+      if (wx.refs.rainLines) {
+        const showRain = wx.rain > 0.04;
+        wx.refs.rainLines.visible = showRain;
+        if (showRain) {
+          wx.refs.rainMat.opacity = wx.rain * 0.42;
+          const pos = wx.refs.rainLines.geometry.attributes.position.array;
+          const seeds = wx.refs.rainSeeds;
+          const g = st.glider.position;
+          const BOX = 72, HALF = 36;
+          const streakDt = 0.048;
+
+          for (let i = 0; i < seeds.length; i += 4) {
+            const fallSpd = seeds[i + 3];
+            seeds[i]     += wx.curWindX * dt * 1.4;
+            seeds[i + 1] -= fallSpd * dt;
+            seeds[i + 2] += wx.curWindZ * dt * 1.4;
+
+            // Wrap seamlessly around glider position
+            let rx = seeds[i]     - g.x;
+            let ry = seeds[i + 1] - g.y;
+            let rz = seeds[i + 2] - g.z;
+            if (rx >  HALF) seeds[i]     -= BOX;
+            if (rx < -HALF) seeds[i]     += BOX;
+            if (ry >  HALF) seeds[i + 1] -= BOX;
+            if (ry < -HALF) seeds[i + 1] += BOX;
+            if (rz >  HALF) seeds[i + 2] -= BOX;
+            if (rz < -HALF) seeds[i + 2] += BOX;
+
+            const j = (i / 4) * 6;
+            const x = seeds[i], y = seeds[i + 1], z = seeds[i + 2];
+            pos[j]     = x;
+            pos[j + 1] = y;
+            pos[j + 2] = z;
+            pos[j + 3] = x - wx.curWindX * streakDt * 1.4;
+            pos[j + 4] = y + fallSpd * streakDt;
+            pos[j + 5] = z - wx.curWindZ * streakDt * 1.4;
+          }
+          wx.refs.rainLines.geometry.attributes.position.needsUpdate = true;
+        }
+      }
+
+      // 8. Relative Wind Vane Arrow in HUD (points in direction wind pushes relative to glider nose)
+      if (wx.ui.windArrow && wx.ui.windSpd) {
+        const wMag = Math.hypot(wx.curWindX, wx.curWindZ);
+        wx.ui.windSpd.textContent = wMag.toFixed(1);
+        const windYaw = Math.atan2(-wx.curWindX, -wx.curWindZ);
+        const relDeg = THREE.MathUtils.radToDeg(st.glider.euler.y - windYaw);
+        wx.ui.windArrow.style.transform = `rotate(${relDeg.toFixed(1)}deg)`;
+      }
+
+      if (wx.toastTimer > 0) {
+        wx.toastTimer -= dt;
+        if (wx.toastTimer <= 0 && wx.ui.toast) wx.ui.toast.classList.remove('show');
+      }
+    }
+
+    // ==================== LIFECYCLE HOOKS ====================
+    app.on('afterInit', () => {
+      discoverSceneObjects(app.three.scene);
+      buildStarsAndRain(app.three.scene);
+      buildWeatherUI();
+
+      addEventListener('keydown', (e) => {
+        unlockThunderAudio();
+        if (e.repeat) return;
+        if (e.code === 'KeyT') cyclePreset(e.shiftKey ? -1 : 1);
+        if (e.code === 'KeyM') wx.muted = !wx.muted;
+      });
+      addEventListener('pointerdown', unlockThunderAudio, { passive: true });
+    });
+
+    app.on('beforeUpdate', ({ dt }) => {
+      applyCrosswind(dt);
+    });
+
+    app.on('afterUpdate', ({ dt }) => {
+      syncAtmosphere(dt);
+    });
+  </script>
+  
 </body>
 </html>
