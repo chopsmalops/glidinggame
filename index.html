@@ -1895,5 +1895,752 @@
       updateOverhaulHUD();
     });
   </script>
+<!-- ==================== APPEND-ONLY CAMERA, GAMEPAD & MOUSE-STEER PATCH ==================== -->
+  <style>
+    /* Top-right Camera & Control Mode Dock */
+    #cam-dock { position: fixed; top: 14px; right: 16px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; z-index: 20; font-family: system-ui, -apple-system, sans-serif; }
+    .cam-pill { display: inline-flex; align-items: center; gap: 6px; background: rgba(15, 28, 46, 0.56); color: #fff; border: 1px solid rgba(255,255,255,0.16); padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: 0.3px; cursor: pointer; backdrop-filter: blur(4px); transition: background 0.15s, border-color 0.15s, transform 0.1s; }
+    .cam-pill:hover { background: rgba(25, 48, 76, 0.78); border-color: rgba(255, 224, 130, 0.55); }
+    .cam-pill:active { transform: scale(0.97); }
+    .cam-pill b { color: #ffe082; font-weight: 700; }
+    .cam-pill.active { background: rgba(24, 92, 118, 0.72); border-color: #38e8ff; }
+    .cam-pill.pad-off { opacity: 0.52; cursor: default; pointer-events: none; }
+    .cam-pill.pad-on { background: rgba(24, 96, 66, 0.72); border-color: #52ffaa; cursor: default; pointer-events: none; }
+    .cam-dot { width: 7px; height: 7px; border-radius: 50%; background: #90a4ae; }
+    .cam-pill.active .cam-dot { background: #38e8ff; box-shadow: 0 0 8px #38e8ff; }
+    .cam-pill.pad-on .cam-dot { background: #52ffaa; box-shadow: 0 0 8px #52ffaa; }
+
+    /* First-Person Cockpit Artificial Horizon HUD */
+    #cockpit-hud { position: fixed; inset: 0; pointer-events: none; display: none; align-items: center; justify-content: center; z-index: 8; }
+    #cockpit-hud.visible { display: flex; }
+    #cockpit-hud svg { width: min(440px, 72vw); height: min(340px, 56vh); overflow: visible; filter: drop-shadow(0 1px 2px rgba(0, 15, 30, 0.75)); }
+
+    /* Virtual Joystick Mouse-Steering Overlay */
+    #mouse-steer-ui { position: fixed; inset: 0; pointer-events: none; display: none; z-index: 9; }
+    #mouse-steer-ui.visible { display: block; }
+    #ms-ring { position: fixed; left: 50%; top: 50%; width: 52px; height: 52px; margin: -26px 0 0 -26px; border-radius: 50%; border: 1.5px solid rgba(255,255,255,0.42); background: rgba(15, 28, 46, 0.14); }
+    #ms-center { position: fixed; left: 50%; top: 50%; width: 5px; height: 5px; margin: -2.5px 0 0 -2.5px; border-radius: 50%; background: rgba(255, 224, 130, 0.85); }
+    #ms-svg { position: fixed; inset: 0; width: 100%; height: 100%; }
+    #ms-dot { position: fixed; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; border: 2px solid #38e8ff; background: rgba(56, 232, 255, 0.28); box-shadow: 0 0 10px rgba(56, 232, 255, 0.75); }
+    #ms-tip { position: fixed; bottom: 48px; left: 50%; transform: translateX(-50%); font-size: 11px; color: rgba(255,255,255,0.86); background: rgba(15, 28, 46, 0.5); padding: 4px 11px; border-radius: 999px; backdrop-filter: blur(4px); }
+
+    /* Standalone patch toast (used if mechanics overhaul toast is not present) */
+    #cam-toast { position: fixed; top: 112px; left: 50%; transform: translateX(-50%) translateY(-6px); background: rgba(15, 28, 46, 0.78); color: #ffe082; font-size: 13px; font-weight: 600; padding: 6px 14px; border-radius: 999px; opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s; backdrop-filter: blur(4px); z-index: 25; }
+    #cam-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+
+  <script type="module">
+    const app = window.GLIDER_APP;
+    if (!app) throw new Error('GLIDER_APP not found.');
+    const THREE = app.three.THREE;
+
+    // ==================== STATE & CONFIG ====================
+    const CAM_MODES = ['CHASE', 'COCKPIT', 'CINEMATIC'];
+    const CTRL = {
+      deadzone: 0.13,
+      mouseDeadzone: 0.07,
+      mouseRadiusRatio: 0.36, // fraction of min(width, height) for full deflection
+      analogPitchRate: 1.65,
+      analogRollRate: 2.35,
+      rudderTrimRate: 0.85,
+      maxPitch: 1.22,
+      maxRoll: 1.25
+    };
+
+    const stCtrl = {
+      camIndex: 0,
+      invertPitch: false,
+      mouseSteer: false,
+      mouseX: 0, mouseY: 0, // normalized [-1, 1] from screen center
+      mouseLmb: false, mouseRmb: false,
+      dragLook: false, lastDragX: 0, lastDragY: 0,
+      lookYaw: 0, lookPitch: 0,
+      gpConnected: false,
+      gpIndex: -1,
+      gpPrevButtons: [],
+      gpBrake: false, gpTuck: false,
+      kbHeld: { up: false, down: false, left: false, right: false, brake: false, tuck: false },
+      synthBrake: false,
+      synthTuck: false,
+      isDispatchingSynth: false,
+      // Smoothed analog rates
+      smoothPitchRate: 0,
+      smoothRollRate: 0,
+      // Cockpit 3D canopy group
+      canopyGroup: null,
+      // Cinematic camera state
+      cinMode: 'FLYBY',
+      cinTimer: 0,
+      cinSide: 1,
+      cinAnchor: new THREE.Vector3(),
+      cinCamPos: new THREE.Vector3(),
+      cinLookPos: new THREE.Vector3(),
+      cinInit: false,
+      cinClosestPassed: false,
+      cinPrevDist: Infinity,
+      // Chase freelook offset storage
+      toastTimer: 0
+    };
+
+    // Scratch math objects
+    const _v1 = new THREE.Vector3();
+    const _v2 = new THREE.Vector3();
+    const _v3 = new THREE.Vector3();
+    const _qBase = new THREE.Quaternion();
+    const _qLook = new THREE.Quaternion();
+    const _eLook = new THREE.Euler(0, 0, 0, 'YXZ');
+
+    // ==================== UI & HUD BUILDER ====================
+    const ui = {};
+    function buildControlsUI() {
+      // Dock in top-right corner
+      const dock = document.createElement('div');
+      dock.id = 'cam-dock';
+      dock.innerHTML = `
+        <button class="cam-pill" id="btn-cam" title="Switch Camera (C)">
+          <span class="cam-dot"></span><span>CAM: <b id="lbl-cam">CHASE</b> [C]</span>
+        </button>
+        <button class="cam-pill" id="btn-ms" title="Toggle Mouse Steering (V)">
+          <span class="cam-dot"></span><span>MOUSE: <b id="lbl-ms">OFF</b> [V]</span>
+        </button>
+        <div class="cam-pill pad-off" id="pill-pad">
+          <span class="cam-dot"></span><span id="lbl-pad">NO GAMEPAD</span>
+        </div>
+      `;
+      document.body.appendChild(dock);
+
+      ui.btnCam = document.getElementById('btn-cam');
+      ui.lblCam = document.getElementById('lbl-cam');
+      ui.btnMs = document.getElementById('btn-ms');
+      ui.lblMs = document.getElementById('lbl-ms');
+      ui.pillPad = document.getElementById('pill-pad');
+      ui.lblPad = document.getElementById('lbl-pad');
+
+      ui.btnCam.addEventListener('click', (e) => { e.stopPropagation(); cycleCamera(1); });
+      ui.btnMs.addEventListener('click', (e) => { e.stopPropagation(); toggleMouseSteer(); });
+
+      // Append shortcuts cleanly to existing bottom hint
+      const hint = document.getElementById('hint');
+      if (hint && !hint.textContent.includes('C Camera')) {
+        hint.textContent += ' · C Camera · V Mouse Steer';
+      }
+
+      // First-Person Cockpit SVG Artificial Horizon
+      const cHud = document.createElement('div');
+      cHud.id = 'cockpit-hud';
+      cHud.innerHTML = `
+        <svg viewBox="-220 -170 440 340" aria-hidden="true">
+          <defs>
+            <clipPath id="ah-clip"><circle cx="0" cy="0" r="128" /></clipPath>
+          </defs>
+          <!-- Bank scale arc -->
+          <path d="M -96 -80 A 125 125 0 0 1 96 -80" fill="none" stroke="rgba(255,255,255,0.42)" stroke-width="1.5" />
+          <line x1="0" y1="-125" x2="0" y2="-134" stroke="#ffe082" stroke-width="2" />
+          <line x1="-62.5" y1="-108.3" x2="-66.5" y2="-115.2" stroke="rgba(255,255,255,0.55)" stroke-width="1.5" />
+          <line x1="62.5" y1="-108.3" x2="66.5" y2="-115.2" stroke="rgba(255,255,255,0.55)" stroke-width="1.5" />
+          <g id="ah-bank-ptr">
+            <polygon points="0,-122 -5,-113 5,-113" fill="#38e8ff" />
+          </g>
+          <!-- Rotating & translating horizon + pitch ladder -->
+          <g clip-path="url(#ah-clip)">
+            <g id="ah-world">
+              <!-- Horizon line -->
+              <line x1="-170" y1="0" x2="-24" y2="0" stroke="#52ffaa" stroke-width="2" />
+              <line x1="24" y1="0" x2="170" y2="0" stroke="#52ffaa" stroke-width="2" />
+              <!-- +15 / +30 climb bars -->
+              <path d="M -42 -48 H -16 V -42 M 16 -42 V -48 H 42" fill="none" stroke="rgba(255,255,255,0.72)" stroke-width="1.5" />
+              <path d="M -54 -96 H -16 V -90 M 16 -90 V -96 H 54" fill="none" stroke="rgba(255,255,255,0.55)" stroke-width="1.5" />
+              <!-- -15 / -30 dive bars (dashed) -->
+              <path d="M -42 48 H -16 V 42 M 16 42 V 48 H 42" fill="none" stroke="rgba(255,193,7,0.75)" stroke-width="1.5" stroke-dasharray="5 3" />
+              <path d="M -54 96 H -16 V 90 M 16 90 V 96 H 54" fill="none" stroke="rgba(255,193,7,0.58)" stroke-width="1.5" stroke-dasharray="5 3" />
+            </g>
+          </g>
+          <!-- Fixed aircraft boresight -->
+          <path d="M -26 0 H -9 L -4 6 L 0 0 L 4 6 L 9 0 H 26" fill="none" stroke="#ffe082" stroke-width="2.2" stroke-linejoin="round" />
+          <circle cx="0" cy="0" r="2.2" fill="#ffe082" />
+        </svg>
+      `;
+      document.body.appendChild(cHud);
+      ui.cockpitHud = cHud;
+      ui.ahWorld = document.getElementById('ah-world');
+      ui.ahBankPtr = document.getElementById('ah-bank-ptr');
+
+      // Virtual Joystick Mouse-Steering Overlay
+      const ms = document.createElement('div');
+      ms.id = 'mouse-steer-ui';
+      ms.innerHTML = `
+        <svg id="ms-svg"><line id="ms-line" x1="50%" y1="50%" x2="50%" y2="50%" stroke="rgba(56,232,255,0.65)" stroke-width="2" stroke-dasharray="4 4" /></svg>
+        <div id="ms-ring"></div>
+        <div id="ms-center"></div>
+        <div id="ms-dot"></div>
+        <div id="ms-tip">Mouse Steer Active · LMB Tuck · RMB Airbrake · V to Exit</div>
+      `;
+      document.body.appendChild(ms);
+      ui.msOverlay = ms;
+      ui.msLine = document.getElementById('ms-line');
+      ui.msDot = document.getElementById('ms-dot');
+
+      // Dedicated notification toast
+      const toast = document.createElement('div');
+      toast.id = 'cam-toast';
+      document.body.appendChild(toast);
+      ui.toast = toast;
+    }
+
+    function notify(msg, sec = 1.8) {
+      if (!ui.toast) return;
+      ui.toast.textContent = msg;
+      ui.toast.classList.add('show');
+      stCtrl.toastTimer = sec;
+    }
+
+    // ==================== 3D COCKPIT CANOPY BOW ====================
+    function attachCockpitFrame() {
+      const mesh = app.state.glider.mesh;
+      if (!mesh || stCtrl.canopyGroup) return;
+
+      const grp = new THREE.Group();
+      const frameMat = new THREE.MeshLambertMaterial({ color: 0x263238 });
+      const glassMat = new THREE.MeshBasicMaterial({
+        color: 0xb2ebf2, transparent: true, opacity: 0.11, depthWrite: false, side: THREE.DoubleSide
+      });
+
+      // Subtle forward canopy arch & side rails positioned well ahead of pilot eye
+      const arch = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.022, 6, 18, Math.PI), frameMat);
+      arch.position.set(0, 0.34, -1.08);
+      arch.rotation.x = 0.25;
+
+      const railL = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.03, 1.05), frameMat);
+      railL.position.set(-0.44, 0.33, -0.58);
+      const railR = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.03, 1.05), frameMat);
+      railR.position.set(0.44, 0.33, -0.58);
+
+      const glass = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.72, 14, 1, true, -Math.PI * 0.5, Math.PI), glassMat);
+      glass.rotation.x = Math.PI * 0.5;
+      glass.rotation.z = Math.PI * 0.5;
+      glass.position.set(0, 0.35, -0.82);
+
+      // Small dashboard lip with heading bead
+      const dash = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.1, 0.26), frameMat);
+      dash.position.set(0, 0.24, -1.16);
+
+      grp.add(arch, railL, railR, glass, dash);
+      grp.visible = false;
+      mesh.add(grp);
+      stCtrl.canopyGroup = grp;
+    }
+
+    // ==================== SYNTHETIC ACTION BRIDGE (BRAKE / TUCK) ====================
+    function dispatchSynthKey(code, down) {
+      stCtrl.isDispatchingSynth = true;
+      window.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', { code, bubbles: true }));
+      stCtrl.isDispatchingSynth = false;
+    }
+
+    function syncSyntheticActions(wantBrake, wantTuck) {
+      const playing = app.state.mode === 'PLAYING' || app.state.mode === '__OVERHAUL__';
+      const targetBrake = playing && wantBrake && !stCtrl.kbHeld.brake;
+      const targetTuck = playing && wantTuck && !targetBrake && !stCtrl.kbHeld.tuck;
+
+      if (targetBrake !== stCtrl.synthBrake) {
+        stCtrl.synthBrake = targetBrake;
+        dispatchSynthKey('Space', targetBrake);
+      }
+      if (targetTuck !== stCtrl.synthTuck) {
+        stCtrl.synthTuck = targetTuck;
+        dispatchSynthKey('ShiftLeft', targetTuck);
+      }
+    }
+
+    // ==================== CAMERA MODE SWITCHING ====================
+    function cycleCamera(step = 1) {
+      stCtrl.camIndex = (stCtrl.camIndex + step + CAM_MODES.length) % CAM_MODES.length;
+      const mode = CAM_MODES[stCtrl.camIndex];
+      stCtrl.lookYaw = 0;
+      stCtrl.lookPitch = 0;
+      stCtrl.cinInit = false;
+
+      if (ui.lblCam) ui.lblCam.textContent = mode;
+      if (ui.btnCam) ui.btnCam.classList.toggle('active', mode !== 'CHASE');
+      if (ui.cockpitHud) ui.cockpitHud.classList.toggle('visible', mode === 'COCKPIT');
+      if (stCtrl.canopyGroup) stCtrl.canopyGroup.visible = (mode === 'COCKPIT');
+
+      // Adjust near plane cleanly for cockpit geometry
+      const cam = app.three.camera;
+      if (cam) {
+        cam.near = mode === 'COCKPIT' ? 0.12 : 0.5;
+        cam.updateProjectionMatrix();
+      }
+      notify(`Camera: ${mode === 'COCKPIT' ? 'First-Person Cockpit' : (mode === 'CINEMATIC' ? 'Cinematic Flyby' : 'Dynamic Chase')}`);
+    }
+
+    function toggleMouseSteer(force) {
+      stCtrl.mouseSteer = typeof force === 'boolean' ? force : !stCtrl.mouseSteer;
+      stCtrl.mouseX = 0;
+      stCtrl.mouseY = 0;
+      stCtrl.mouseLmb = false;
+      stCtrl.mouseRmb = false;
+      if (ui.lblMs) ui.lblMs.textContent = stCtrl.mouseSteer ? 'ON' : 'OFF';
+      if (ui.btnMs) ui.btnMs.classList.toggle('active', stCtrl.mouseSteer);
+      if (!stCtrl.mouseSteer) {
+        syncSyntheticActions(stCtrl.gpBrake, stCtrl.gpTuck);
+        if (ui.msOverlay) ui.msOverlay.classList.remove('visible');
+      }
+      notify(stCtrl.mouseSteer ? 'Mouse Steering: ON (Center cursor to level)' : 'Mouse Steering: OFF');
+    }
+
+    // ==================== GAMEPAD API & HAPTICS ====================
+    function rumble(durationMs, weak = 0.25, strong = 0.2) {
+      if (!stCtrl.gpConnected || stCtrl.gpIndex < 0) return;
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      const gp = pads[stCtrl.gpIndex];
+      const act = gp?.vibrationActuator;
+      if (act && typeof act.playEffect === 'function') {
+        act.playEffect('dual-rumble', {
+          startDelay: 0, duration: durationMs,
+          weakMagnitude: THREE.MathUtils.clamp(weak, 0, 1),
+          strongMagnitude: THREE.MathUtils.clamp(strong, 0, 1)
+        }).catch(() => {});
+      }
+    }
+
+    function applyRadialDeadzone(x, y, dz) {
+      const mag = Math.hypot(x, y);
+      if (mag <= dz) return { x: 0, y: 0 };
+      const scaled = (mag - dz) / (1 - dz);
+      // Smooth hybrid linear + cubic curve for micro-precision near center
+      const curved = 0.52 * scaled + 0.48 * scaled * scaled * scaled;
+      const k = curved / mag;
+      return { x: x * k, y: y * k };
+    }
+
+    function pollGamepad(dt) {
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      let gp = stCtrl.gpIndex >= 0 ? pads[stCtrl.gpIndex] : null;
+      if (!gp || !gp.connected) {
+        gp = null;
+        for (let i = 0; i < pads.length; i++) {
+          if (pads[i] && pads[i].connected) { gp = pads[i]; stCtrl.gpIndex = i; break; }
+        }
+      }
+
+      const connected = Boolean(gp);
+      if (connected !== stCtrl.gpConnected) {
+        stCtrl.gpConnected = connected;
+        if (ui.pillPad && ui.lblPad) {
+          ui.pillPad.classList.toggle('pad-on', connected);
+          ui.pillPad.classList.toggle('pad-off', !connected);
+          ui.lblPad.textContent = connected ? 'GAMEPAD READY' : 'NO GAMEPAD';
+        }
+        if (connected) notify('Gamepad Connected (Y: Cam · LT: Brake · RT: Tuck)', 2.4);
+      }
+
+      if (!gp) {
+        stCtrl.gpBrake = false;
+        stCtrl.gpTuck = false;
+        return null;
+      }
+
+      const btn = (idx) => Boolean(gp.buttons[idx]?.pressed);
+      const val = (idx) => gp.buttons[idx]?.value || 0;
+      const justPressed = (idx) => btn(idx) && !stCtrl.gpPrevButtons[idx];
+
+      // Action buttons (edge-triggered)
+      if (justPressed(0)) { // A / Cross: Launch, Takeoff, or Restart on crash
+        if (app.state.mode === 'CRASHED') app.reset(true);
+        else if (app.state.mode === 'MENU' || app.state.mode === 'LANDED') app.takeoff();
+      }
+      if (justPressed(3)) cycleCamera(1); // Y / Triangle: Switch camera
+      if (justPressed(2) || justPressed(9)) app.reset(true); // X / Start: Restart
+      if (justPressed(11)) { // R3: Toggle pitch invert or force cinematic cut
+        if (CAM_MODES[stCtrl.camIndex] === 'CINEMATIC') {
+          stCtrl.cinTimer = 0;
+        } else {
+          stCtrl.invertPitch = !stCtrl.invertPitch;
+          notify(`Pitch Controls: ${stCtrl.invertPitch ? 'Inverted (Sim)' : 'Standard'}`);
+        }
+      }
+
+      // Save button snapshot
+      for (let i = 0; i < gp.buttons.length; i++) stCtrl.gpPrevButtons[i] = btn(i);
+
+      // Sticks
+      const left = applyRadialDeadzone(gp.axes[0] || 0, gp.axes[1] || 0, CTRL.deadzone);
+      const right = applyRadialDeadzone(gp.axes[2] || 0, gp.axes[3] || 0, CTRL.deadzone + 0.03);
+
+      // Right stick free-look
+      if (Math.abs(right.x) > 0 || Math.abs(right.y) > 0) {
+        const targetYaw = -right.x * 1.45;
+        const targetPitch = -right.y * 0.72;
+        stCtrl.lookYaw += (targetYaw - stCtrl.lookYaw) * Math.min(1, 9 * dt);
+        stCtrl.lookPitch += (targetPitch - stCtrl.lookPitch) * Math.min(1, 9 * dt);
+      } else if (!stCtrl.dragLook) {
+        stCtrl.lookYaw *= Math.exp(-6.5 * dt);
+        stCtrl.lookPitch *= Math.exp(-6.5 * dt);
+      }
+
+      // Analog triggers + bumpers
+      stCtrl.gpBrake = val(6) > 0.22 || btn(1); // LT or B
+      stCtrl.gpTuck = val(7) > 0.22;            // RT
+      const rudder = (btn(4) ? 1 : 0) - (btn(5) ? 1 : 0); // LB = yaw left, RB = yaw right
+
+      return {
+        // Positive roll = bank left, negative roll = bank right
+        roll: -left.x,
+        // Up on stick (left.y < 0) = nose up in Standard mode
+        pitch: (-left.y) * (stCtrl.invertPitch ? -1 : 1),
+        rudder
+      };
+    }
+
+    // ==================== ANALOG STEERING APPLICATION (BEFORE PHYSICS) ====================
+    function applyAnalogControls(dt) {
+      const gp = pollGamepad(dt);
+      const playing = app.state.mode === 'PLAYING' || app.state.mode === '__OVERHAUL__';
+
+      // Sync Airbrake & Aero Tuck from Gamepad / Mouse into base + overhaul physics
+      const wantBrake = stCtrl.gpBrake || (stCtrl.mouseSteer && stCtrl.mouseRmb);
+      const wantTuck = stCtrl.gpTuck || (stCtrl.mouseSteer && stCtrl.mouseLmb);
+      syncSyntheticActions(wantBrake, wantTuck);
+
+      // Toggle Mouse Steer visual HUD
+      if (ui.msOverlay) {
+        const showMs = stCtrl.mouseSteer && playing;
+        ui.msOverlay.classList.toggle('visible', showMs);
+        if (showMs) {
+          const cx = innerWidth * 0.5, cy = innerHeight * 0.5;
+          const maxR = Math.min(innerWidth, innerHeight) * CTRL.mouseRadiusRatio;
+          const px = cx + stCtrl.mouseX * maxR;
+          const py = cy + stCtrl.mouseY * maxR;
+          ui.msDot.style.left = `${px}px`;
+          ui.msDot.style.top = `${py}px`;
+          ui.msLine.setAttribute('x1', cx); ui.msLine.setAttribute('y1', cy);
+          ui.msLine.setAttribute('x2', px); ui.msLine.setAttribute('y2', py);
+        }
+      }
+
+      if (!playing) {
+        stCtrl.smoothPitchRate = 0;
+        stCtrl.smoothRollRate = 0;
+        return;
+      }
+
+      const g = app.state.glider;
+      const kbPitchActive = stCtrl.kbHeld.up || stCtrl.kbHeld.down;
+      const kbRollActive = stCtrl.kbHeld.left || stCtrl.kbHeld.right;
+      const speedAuth = THREE.MathUtils.clamp(app.state.speed / 22, 0.45, 1.2);
+
+      // 1. Gamepad Left Stick (true proportional rate control + auto-level hold compensation)
+      if (gp && (Math.abs(gp.pitch) > 0 || Math.abs(gp.roll) > 0 || gp.rudder !== 0)) {
+        if (!kbPitchActive) {
+          const targetP = gp.pitch * CTRL.analogPitchRate * speedAuth;
+          stCtrl.smoothPitchRate += (targetP - stCtrl.smoothPitchRate) * Math.min(1, 11 * dt);
+          g.euler.x = THREE.MathUtils.clamp(g.euler.x + stCtrl.smoothPitchRate * dt, -CTRL.maxPitch, CTRL.maxPitch);
+        }
+        if (!kbRollActive && Math.abs(gp.roll) > 0) {
+          const targetR = gp.roll * CTRL.analogRollRate * speedAuth;
+          stCtrl.smoothRollRate += (targetR - stCtrl.smoothRollRate) * Math.min(1, 12 * dt);
+          // Compensate for passive wing-leveling drift while pilot actively holds stick
+          const holdComp = g.euler.z * 0.55 * dt;
+          g.euler.z = THREE.MathUtils.clamp(g.euler.z + stCtrl.smoothRollRate * dt + holdComp, -CTRL.maxRoll, CTRL.maxRoll);
+        }
+        if (gp.rudder !== 0) {
+          g.euler.y += gp.rudder * CTRL.rudderTrimRate * dt;
+        }
+        return;
+      }
+
+      // 2. Mouse Steering (smooth virtual-joystick attitude + pitch rate)
+      if (stCtrl.mouseSteer) {
+        const ms = applyRadialDeadzone(stCtrl.mouseX, stCtrl.mouseY, CTRL.mouseDeadzone);
+        const pitchSign = stCtrl.invertPitch ? -1 : 1;
+
+        if (!kbRollActive) {
+          // Proportional target bank angle feels intuitive & prevents over-rolling
+          const targetBank = -ms.x * CTRL.maxRoll;
+          const bankErr = targetBank - g.euler.z;
+          g.euler.z = THREE.MathUtils.clamp(g.euler.z + bankErr * Math.min(1, 7.5 * dt), -CTRL.maxRoll, CTRL.maxRoll);
+        }
+        if (!kbPitchActive) {
+          // Smooth target pitch angle with responsive rate
+          const targetPitch = (-ms.y * pitchSign) * (CTRL.maxPitch * 0.78);
+          const pitchErr = targetPitch - g.euler.x;
+          g.euler.x = THREE.MathUtils.clamp(g.euler.x + pitchErr * Math.min(1, 5.2 * dt), -CTRL.maxPitch, CTRL.maxPitch);
+        }
+      }
+    }
+
+    // ==================== CAMERA RENDERERS (AFTER PHYSICS) ====================
+    function clampAwayFromIslands(pos) {
+      const islands = app.state.islands;
+      for (let i = 0; i < islands.length; i++) {
+        const isl = islands[i];
+        const dx = pos.x - isl.x, dz = pos.z - isl.z;
+        const d = Math.hypot(dx, dz);
+        const padR = isl.radius + 5.5;
+        if (d < padR && pos.y < isl.topY + 5.5 && pos.y > isl.topY - isl.height - 6) {
+          if (pos.y >= isl.topY - 3) {
+            pos.y = isl.topY + 6.0;
+          } else {
+            const nx = d > 0.01 ? dx / d : 1;
+            const nz = d > 0.01 ? dz / d : 0;
+            pos.x = isl.x + nx * padR;
+            pos.z = isl.z + nz * padR;
+          }
+        }
+      }
+      pos.y = Math.max(pos.y, app.config.cloudFloor + 12);
+      return pos;
+    }
+
+    function pickNewCinematicShot() {
+      const st = app.state, g = st.glider;
+      stCtrl.cinSide *= -1;
+      stCtrl.cinMode = stCtrl.cinMode === 'FLYBY' ? 'WINGMAN' : 'FLYBY';
+      stCtrl.cinClosestPassed = false;
+      stCtrl.cinPrevDist = Infinity;
+
+      if (stCtrl.cinMode === 'FLYBY') {
+        stCtrl.cinTimer = 5.5;
+        // Place camera ahead of glider trajectory, offset to side & slightly below/above
+        const vel = g.velocity.lengthSq() > 4 ? g.velocity : _v1.set(0, 0, -25).applyEuler(g.euler);
+        _v2.set(1, 0, 0).applyEuler(g.euler);
+        stCtrl.cinAnchor.copy(g.position)
+          .addScaledVector(vel, 1.65)
+          .addScaledVector(_v2, stCtrl.cinSide * (10 + Math.random() * 6));
+        stCtrl.cinAnchor.y += (Math.random() - 0.35) * 9;
+        clampAwayFromIslands(stCtrl.cinAnchor);
+        stCtrl.cinCamPos.copy(stCtrl.cinAnchor);
+      } else {
+        stCtrl.cinTimer = 6.2;
+      }
+    }
+
+    function updateCameraModes(dt) {
+      const mode = CAM_MODES[stCtrl.camIndex];
+      const st = app.state, g = st.glider, cam = app.three.camera;
+      if (!cam) return;
+
+      // ---------- MODE 0: CHASE + FREELOOK OFFSET ----------
+      if (mode === 'CHASE') {
+        if (Math.abs(stCtrl.lookYaw) > 0.004 || Math.abs(stCtrl.lookPitch) > 0.004) {
+          // Orbit the current chase camera around the glider by lookYaw / lookPitch
+          _v1.copy(cam.position).sub(g.position);
+          const dist = _v1.length();
+          const baseYaw = Math.atan2(_v1.x, _v1.z);
+          const baseElev = Math.asin(THREE.MathUtils.clamp(_v1.y / Math.max(0.1, dist), -0.95, 0.95));
+          const yaw = baseYaw + stCtrl.lookYaw;
+          const elev = THREE.MathUtils.clamp(baseElev - stCtrl.lookPitch * 0.7, -0.25, 1.15);
+          cam.position.set(
+            g.position.x + Math.sin(yaw) * Math.cos(elev) * dist,
+            g.position.y + Math.sin(elev) * dist,
+            g.position.z + Math.cos(yaw) * Math.cos(elev) * dist
+          );
+          cam.lookAt(g.position.x, g.position.y + 0.7, g.position.z);
+        }
+        return;
+      }
+
+      // ---------- MODE 1: FIRST-PERSON COCKPIT ----------
+      if (mode === 'COCKPIT') {
+        // Pilot eye mounted right behind nose canopy, synced to glider orientation
+        _v1.set(0, 0.56, -0.26).applyEuler(g.euler).add(g.position);
+        cam.position.copy(_v1);
+
+        _qBase.setFromEuler(g.euler);
+        // Subtle pilot look-into-turn + right-stick / drag freelook
+        const turnLead = st.mode === 'PLAYING' ? g.euler.z * 0.14 : 0;
+        _eLook.set(stCtrl.lookPitch * 0.75, stCtrl.lookYaw * 1.1 + turnLead, 0, 'YXZ');
+        _qLook.setFromEuler(_eLook);
+        cam.quaternion.copy(_qBase).multiply(_qLook);
+
+        // Dynamic speed FOV (wider peripheral sensation of speed)
+        const spdNorm = THREE.MathUtils.clamp((st.speed - 10) / 48, 0, 1);
+        const targetFov = 72 + spdNorm * 22;
+        if (Math.abs(targetFov - cam.fov) > 0.02) {
+          cam.fov += (targetFov - cam.fov) * Math.min(1, 7 * dt);
+          cam.updateProjectionMatrix();
+        }
+
+        // Sync SVG Artificial Horizon with actual 3D pitch & roll
+        if (ui.ahWorld && ui.ahBankPtr) {
+          const rollDeg = THREE.MathUtils.radToDeg(g.euler.z);
+          const pitchPx = THREE.MathUtils.clamp(g.euler.x * 185, -125, 125);
+          ui.ahWorld.setAttribute('transform', `rotate(${rollDeg.toFixed(2)}) translate(0 ${pitchPx.toFixed(2)})`);
+          ui.ahBankPtr.setAttribute('transform', `rotate(${(-rollDeg).toFixed(2)})`);
+        }
+        return;
+      }
+
+      // ---------- MODE 2: CINEMATIC FLYBY & WINGMAN ----------
+      if (mode === 'CINEMATIC') {
+        // Scenic orbit when parked, menu, or crashed
+        if (st.mode !== 'PLAYING') {
+          const ang = st.elapsed * 0.28 + stCtrl.lookYaw;
+          _v1.set(g.position.x + Math.sin(ang) * 16.5, g.position.y + 4.2 + Math.sin(st.elapsed * 0.5) * 1.6, g.position.z + Math.cos(ang) * 16.5);
+          clampAwayFromIslands(_v1);
+          if (!stCtrl.cinInit) { stCtrl.cinCamPos.copy(_v1); stCtrl.cinLookPos.copy(g.position); stCtrl.cinInit = true; }
+          stCtrl.cinCamPos.lerp(_v1, 1 - Math.exp(-3.5 * dt));
+          stCtrl.cinLookPos.lerp(g.position, 1 - Math.exp(-5 * dt));
+          cam.position.copy(stCtrl.cinCamPos);
+          cam.lookAt(stCtrl.cinLookPos);
+          cam.fov += (52 - cam.fov) * Math.min(1, 4 * dt);
+          cam.updateProjectionMatrix();
+          return;
+        }
+
+        stCtrl.cinTimer -= dt;
+        const distNow = stCtrl.cinCamPos.distanceTo(g.position);
+        if (stCtrl.cinMode === 'FLYBY') {
+          if (distNow > stCtrl.cinPrevDist && distNow > 18) stCtrl.cinClosestPassed = true;
+          stCtrl.cinPrevDist = distNow;
+          if (!stCtrl.cinInit || stCtrl.cinTimer <= 0 || (stCtrl.cinClosestPassed && distNow > 52) || distNow > 95) {
+            pickNewCinematicShot();
+            stCtrl.cinInit = true;
+          }
+        } else if (!stCtrl.cinInit || stCtrl.cinTimer <= 0) {
+          pickNewCinematicShot();
+          stCtrl.cinInit = true;
+        }
+
+        if (stCtrl.cinMode === 'FLYBY') {
+          // Subtle cinematic drift while panning smoothly onto the glider
+          stCtrl.cinCamPos.y += 0.6 * dt;
+          _v3.copy(g.position).addScaledVector(g.velocity, 0.14);
+          stCtrl.cinLookPos.lerp(_v3, 1 - Math.exp(-11 * dt));
+          cam.position.copy(stCtrl.cinCamPos);
+          cam.lookAt(stCtrl.cinLookPos);
+          // Telephoto when distant, dramatic wide angle at pass-by
+          const zoomFov = THREE.MathUtils.clamp(68 - distNow * 0.34, 42, 68);
+          cam.fov += (zoomFov - cam.fov) * Math.min(1, 5 * dt);
+          cam.updateProjectionMatrix();
+        } else {
+          // Sweeping Hero Wingman Camera
+          const sweep = Math.sin(st.elapsed * 0.45) * 0.45 + stCtrl.lookYaw;
+          const relYaw = g.euler.y + stCtrl.cinSide * 1.15 + sweep;
+          _v1.set(
+            g.position.x + Math.sin(relYaw) * 14.5,
+            g.position.y + 3.4 + Math.cos(st.elapsed * 0.6) * 2.2 - stCtrl.lookPitch * 4,
+            g.position.z + Math.cos(relYaw) * 14.5
+          );
+          clampAwayFromIslands(_v1);
+          stCtrl.cinCamPos.lerp(_v1, 1 - Math.exp(-4.8 * dt));
+          _v3.copy(g.position).addScaledVector(g.velocity, 0.22);
+          stCtrl.cinLookPos.lerp(_v3, 1 - Math.exp(-8 * dt));
+          cam.position.copy(stCtrl.cinCamPos);
+          cam.lookAt(stCtrl.cinLookPos);
+          cam.fov += (58 - cam.fov) * Math.min(1, 4 * dt);
+          cam.updateProjectionMatrix();
+        }
+      }
+    }
+
+    // ==================== EVENT LISTENERS & LIFECYCLE HOOKS ====================
+    app.on('afterInit', () => {
+      buildControlsUI();
+      attachCockpitFrame();
+
+      // Track real keyboard inputs + C / V / I shortcuts
+      const onKey = (down) => (e) => {
+        if (stCtrl.isDispatchingSynth) return;
+        const c = e.code;
+        if (c === 'KeyW' || c === 'ArrowUp') stCtrl.kbHeld.up = down;
+        if (c === 'KeyS' || c === 'ArrowDown') stCtrl.kbHeld.down = down;
+        if (c === 'KeyA' || c === 'ArrowLeft') stCtrl.kbHeld.left = down;
+        if (c === 'KeyD' || c === 'ArrowRight') stCtrl.kbHeld.right = down;
+        if (c === 'Space') stCtrl.kbHeld.brake = down;
+        if (c === 'ShiftLeft' || c === 'ShiftRight') stCtrl.kbHeld.tuck = down;
+
+        if (down && !e.repeat) {
+          if (c === 'KeyC') {
+            if (e.shiftKey && CAM_MODES[stCtrl.camIndex] === 'CINEMATIC') {
+              pickNewCinematicShot();
+              notify('New Cinematic Angle');
+            } else {
+              cycleCamera(1);
+            }
+          }
+          if (c === 'KeyV') toggleMouseSteer();
+          if (c === 'KeyI') stCtrl.invertPitch = !stCtrl.invertPitch;
+        }
+      };
+      addEventListener('keydown', onKey(true));
+      addEventListener('keyup', onKey(false));
+
+      // Mouse Steering & Freelook Drag handlers
+      addEventListener('pointermove', (e) => {
+        if (stCtrl.dragLook) {
+          const dx = e.clientX - stCtrl.lastDragX;
+          const dy = e.clientY - stCtrl.lastDragY;
+          stCtrl.lastDragX = e.clientX;
+          stCtrl.lastDragY = e.clientY;
+          stCtrl.lookYaw = THREE.MathUtils.clamp(stCtrl.lookYaw - dx * 0.006, -2.4, 2.4);
+          stCtrl.lookPitch = THREE.MathUtils.clamp(stCtrl.lookPitch - dy * 0.005, -0.9, 0.9);
+          return;
+        }
+        if (!stCtrl.mouseSteer) return;
+        const maxR = Math.max(60, Math.min(innerWidth, innerHeight) * CTRL.mouseRadiusRatio);
+        stCtrl.mouseX = THREE.MathUtils.clamp((e.clientX - innerWidth * 0.5) / maxR, -1, 1);
+        stCtrl.mouseY = THREE.MathUtils.clamp((e.clientY - innerHeight * 0.5) / maxR, -1, 1);
+      });
+
+      addEventListener('pointerdown', (e) => {
+        if (e.target.closest && (e.target.closest('#cam-dock') || e.target.closest('#banner .card'))) return;
+        // Middle-click or Alt+Left-Click for free-look drag
+        if (e.button === 1 || (e.button === 0 && e.altKey)) {
+          e.preventDefault();
+          stCtrl.dragLook = true;
+          stCtrl.lastDragX = e.clientX;
+          stCtrl.lastDragY = e.clientY;
+          return;
+        }
+        if (stCtrl.mouseSteer && app.state.mode === 'PLAYING') {
+          if (e.button === 0) stCtrl.mouseLmb = true;
+          if (e.button === 2) stCtrl.mouseRmb = true;
+        }
+      });
+
+      addEventListener('pointerup', (e) => {
+        if (e.button === 1 || e.button === 0) stCtrl.dragLook = false;
+        if (e.button === 0) stCtrl.mouseLmb = false;
+        if (e.button === 2) stCtrl.mouseRmb = false;
+      });
+
+      addEventListener('contextmenu', (e) => {
+        if (stCtrl.mouseSteer && app.state.mode === 'PLAYING') e.preventDefault();
+      });
+
+      addEventListener('blur', () => {
+        stCtrl.kbHeld.up = stCtrl.kbHeld.down = stCtrl.kbHeld.left = stCtrl.kbHeld.right = stCtrl.kbHeld.brake = stCtrl.kbHeld.tuck = false;
+        stCtrl.mouseLmb = stCtrl.mouseRmb = stCtrl.dragLook = false;
+        stCtrl.mouseX = stCtrl.mouseY = 0;
+        syncSyntheticActions(false, false);
+      });
+
+      addEventListener('gamepadconnected', (e) => { stCtrl.gpIndex = e.gamepad.index; });
+      addEventListener('gamepaddisconnected', (e) => { if (stCtrl.gpIndex === e.gamepad.index) stCtrl.gpIndex = -1; });
+    });
+
+    // Haptic feedback hooks for Gamepad
+    app.on('onRingPass', () => rumble(160, 0.55, 0.35));
+    app.on('onFeatherCollect', () => rumble(85, 0.35, 0.12));
+    app.on('onBeaconLand', ({ newlyActivated }) => rumble(newlyActivated ? 260 : 120, 0.45, newlyActivated ? 0.5 : 0.2));
+    app.on('onCrash', () => rumble(380, 0.85, 0.9));
+    app.on('onReset', () => { stCtrl.cinInit = false; stCtrl.lookYaw = 0; stCtrl.lookPitch = 0; });
+
+    // Apply analog inputs before physics runs
+    app.on('beforeUpdate', ({ dt }) => {
+      applyAnalogControls(dt);
+    });
+
+    // Apply camera modes & UI updates after physics and base/overhaul camera run
+    app.on('afterUpdate', ({ dt }) => {
+      updateCameraModes(dt);
+      if (stCtrl.toastTimer > 0) {
+        stCtrl.toastTimer -= dt;
+        if (stCtrl.toastTimer <= 0 && ui.toast) ui.toast.classList.remove('show');
+      }
+    });
+  </script>
 </body>
 </html>
