@@ -3961,6 +3961,954 @@
       syncAtmosphere(dt);
     });
   </script>
-  
+  <!-- ==================== APPEND-ONLY EASY EXPLORATION MODE & HUGE WORLD PATCH ==================== -->
+  <style>
+    /* Fallback dock if Camera/Weather patches are not installed */
+    #exp-fallback-dock { position: fixed; top: 14px; right: 16px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; z-index: 20; font-family: system-ui, -apple-system, sans-serif; }
+    .exp-pill { display: inline-flex; align-items: center; gap: 6px; background: rgba(15, 28, 46, 0.58); color: #fff; border: 1px solid rgba(255,255,255,0.18); padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: 0.3px; cursor: pointer; backdrop-filter: blur(4px); transition: background 0.15s, border-color 0.15s, transform 0.1s; font-family: system-ui, -apple-system, sans-serif; }
+    .exp-pill:hover { background: rgba(25, 48, 76, 0.82); border-color: rgba(255, 224, 130, 0.6); }
+    .exp-pill:active { transform: scale(0.97); }
+    .exp-pill b { color: #ffe082; font-weight: 700; }
+    .exp-pill.chill { background: rgba(22, 92, 72, 0.74); border-color: #52ffaa; }
+    .exp-pill.assisted { background: rgba(34, 78, 114, 0.74); border-color: #38e8ff; }
+    .exp-pill.sim { background: rgba(96, 46, 36, 0.72); border-color: #ffab40; }
+    .exp-dot { width: 8px; height: 8px; border-radius: 50%; background: #52ffaa; box-shadow: 0 0 8px currentColor; }
+
+    /* Region Discovery Banner */
+    #exp-region { position: fixed; top: 82px; left: 50%; transform: translateX(-50%) translateY(-8px); text-align: center; pointer-events: none; opacity: 0; transition: opacity 0.45s, transform 0.45s; z-index: 22; text-shadow: 0 2px 12px rgba(8, 20, 36, 0.75); }
+    #exp-region.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    #exp-region .r-kicker { font-size: 10px; font-weight: 700; letter-spacing: 2.2px; text-transform: uppercase; color: #ffe082; opacity: 0.92; }
+    #exp-region .r-name { font-size: 24px; font-weight: 700; color: #fff; letter-spacing: 0.6px; margin-top: 2px; }
+
+    /* Small Easy-Mode Boost/Assist Notice */
+    #exp-toast { position: fixed; bottom: 52px; left: 50%; transform: translateX(-50%) translateY(6px); background: rgba(15, 28, 46, 0.78); color: #a7ffeb; font-size: 13px; font-weight: 600; padding: 6px 14px; border-radius: 999px; opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s; backdrop-filter: blur(4px); z-index: 26; }
+    #exp-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    /* Interactive World Map Overlay (Tab) */
+    #exp-map-modal { position: fixed; inset: 0; background: rgba(8, 18, 32, 0.72); backdrop-filter: blur(7px); display: none; align-items: center; justify-content: center; z-index: 40; font-family: system-ui, -apple-system, sans-serif; }
+    #exp-map-modal.open { display: flex; }
+    #exp-map-card { background: rgba(14, 28, 46, 0.92); border: 1px solid rgba(255,255,255,0.18); border-radius: 16px; padding: 16px 18px 14px; color: #fff; box-shadow: 0 20px 50px rgba(0,0,0,0.45); max-width: 94vw; }
+    #exp-map-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 10px; }
+    #exp-map-head h2 { font-size: 16px; letter-spacing: 0.4px; color: #ffe082; }
+    #exp-map-head span { font-size: 12px; opacity: 0.85; }
+    #exp-map-close { background: rgba(255,255,255,0.12); color: #fff; border: none; border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    #exp-map-close:hover { background: rgba(255,255,255,0.24); }
+    #exp-map-canvas { display: block; width: min(620px, 84vw); height: min(560px, 68vh); border-radius: 10px; background: radial-gradient(circle at 50% 48%, #1a3b5c 0%, #0d1f33 100%); border: 1px solid rgba(255,255,255,0.12); cursor: crosshair; }
+    #exp-map-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-top: 9px; font-size: 11px; color: rgba(255,255,255,0.82); }
+    .exp-leg { display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .exp-leg i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  </style>
+
+  <script type="module">
+    const app = window.GLIDER_APP;
+    if (!app) throw new Error('GLIDER_APP not found.');
+    const THREE = app.three.THREE;
+
+    // ==================== DIFFICULTY MODES ====================
+    // Default = 0 (CHILL): Very easy, crash-proof, effortless climbing & Shift glide boost.
+    const MODES = [
+      {
+        id: 'CHILL', label: 'CHILL (EASY)', cls: 'chill', dot: '#52ffaa',
+        desc: 'Crash-proof · Effortless climb · Shift Boost · Soft auto-landing',
+        minSpeed: 24, boostSpeed: 54, climbLift: 7.2, sinkCushion: 4.8,
+        autoLevel: 1.8, crashProof: true, cliffBumper: true,
+        landAssist: true, featherMagnet: 18, calmWind: true
+      },
+      {
+        id: 'ASSISTED', label: 'ASSISTED', cls: 'assisted', dot: '#38e8ff',
+        desc: 'Cloud rescue · Forgiving landings · Gentle anti-stall',
+        minSpeed: 17, boostSpeed: 40, climbLift: 2.2, sinkCushion: 1.6,
+        autoLevel: 0.6, crashProof: false, cliffBumper: true,
+        landAssist: true, featherMagnet: 12, calmWind: false
+      },
+      {
+        id: 'SIM', label: 'CLASSIC SIM', cls: 'sim', dot: '#ffab40',
+        desc: 'Full original flight physics & strict landings on the huge map',
+        minSpeed: 0, boostSpeed: 0, climbLift: 0, sinkCushion: 0,
+        autoLevel: 0, crashProof: false, cliffBumper: false,
+        landAssist: false, featherMagnet: 0, calmWind: false
+      }
+    ];
+
+    // ==================== HUGE 6-REGION SKY ARCHIPELAGO ====================
+    const REGIONS = [
+      { id: 'starter',  name: 'Starter Atoll',        x: 0,    z: -155, r: 225, tint: 'rgba(120, 210, 150, 0.10)' },
+      { id: 'highland', name: 'Sunspire Highlands',   x: 0,    z: -710, r: 295, tint: 'rgba(255, 213, 79, 0.10)' },
+      { id: 'emerald',  name: 'Emerald Cascades',     x: 495,  z: -135, r: 300, tint: 'rgba(77, 208, 225, 0.10)' },
+      { id: 'canyon',   name: 'Whispering Canyons',   x: -505, z: -135, r: 300, tint: 'rgba(255, 138, 101, 0.10)' },
+      { id: 'outlands', name: 'Cloudbreak Outlands',  x: 10,   z: 335,  r: 315, tint: 'rgba(180, 215, 255, 0.10)' },
+      { id: 'rim',      name: 'Skyring Frontier',     x: 0,    z: -680, r: 760, tint: 'rgba(179, 136, 255, 0.06)' }
+    ];
+
+    // 28 new handcrafted islands (ids 7..34) with roomy plateaus (radius 20-30) & landmarks
+    const EXTRA_ISLANDS = [
+      // Sunspire Highlands (North — soaring upward to the summit citadel)
+      { id: 7,  x: 10,   y: 74,  z: -445, radius: 22, height: 34, hasBeacon: true, landmark: 'arch' },
+      { id: 8,  x: -155, y: 86,  z: -540, radius: 21, height: 36, hasBeacon: true },
+      { id: 9,  x: 150,  y: 92,  z: -565, radius: 22, height: 36, hasBeacon: true },
+      { id: 10, x: -30,  y: 108, z: -685, radius: 24, height: 42, hasBeacon: true, landmark: 'monolith' },
+      { id: 11, x: 120,  y: 122, z: -800, radius: 23, height: 44, hasBeacon: true },
+      { id: 12, x: -10,  y: 142, z: -935, radius: 30, height: 52, hasBeacon: true, landmark: 'citadel' },
+
+      // Emerald Cascades (East — terraced waterfall islands)
+      { id: 13, x: 260,  y: 44,  z: -135, radius: 22, height: 28, hasBeacon: true },
+      { id: 14, x: 355,  y: 58,  z: -305, radius: 24, height: 32, hasBeacon: true, landmark: 'arch' },
+      { id: 15, x: 485,  y: 38,  z: -145, radius: 26, height: 30, hasBeacon: true },
+      { id: 16, x: 425,  y: 28,  z: 35,   radius: 22, height: 26, hasBeacon: true },
+      { id: 17, x: 645,  y: 66,  z: -275, radius: 28, height: 38, hasBeacon: true, landmark: 'spire' },
+      { id: 18, x: 725,  y: 48,  z: -45,  radius: 25, height: 34, hasBeacon: true },
+
+      // Whispering Canyons (West — dramatic stone monoliths & high mesas)
+      { id: 19, x: -285, y: 36,  z: -110, radius: 22, height: 28, hasBeacon: true },
+      { id: 20, x: -365, y: 54,  z: -295, radius: 24, height: 34, hasBeacon: true, landmark: 'monolith' },
+      { id: 21, x: -495, y: 42,  z: -140, radius: 25, height: 32, hasBeacon: true },
+      { id: 22, x: -425, y: 22,  z: 55,   radius: 22, height: 24, hasBeacon: true },
+      { id: 23, x: -640, y: 68,  z: -320, radius: 27, height: 40, hasBeacon: true, landmark: 'arch' },
+      { id: 24, x: -720, y: 46,  z: -75,  radius: 26, height: 34, hasBeacon: true, landmark: 'spire' },
+
+      // Cloudbreak Outlands (South — sweeping low plateaus near the cloud sea)
+      { id: 25, x: 25,   y: 26,  z: 155,  radius: 24, height: 24, hasBeacon: true },
+      { id: 26, x: -175, y: 18,  z: 225,  radius: 23, height: 22, hasBeacon: true },
+      { id: 27, x: 225,  y: 22,  z: 235,  radius: 23, height: 22, hasBeacon: true },
+      { id: 28, x: -35,  y: 14,  z: 385,  radius: 28, height: 20, hasBeacon: true, landmark: 'arch' },
+      { id: 29, x: -270, y: 32,  z: 435,  radius: 24, height: 28, hasBeacon: true },
+      { id: 30, x: 285,  y: 34,  z: 455,  radius: 25, height: 28, hasBeacon: true, landmark: 'spire' },
+
+      // Skyring Frontier (NE & NW high-altitude sanctuaries)
+      { id: 31, x: 455,  y: 88,  z: -565, radius: 25, height: 40, hasBeacon: true },
+      { id: 32, x: 625,  y: 112, z: -745, radius: 29, height: 46, hasBeacon: true, landmark: 'citadel' },
+      { id: 33, x: -445, y: 86,  z: -570, radius: 25, height: 40, hasBeacon: true },
+      { id: 34, x: -615, y: 114, z: -755, radius: 29, height: 46, hasBeacon: true, landmark: 'citadel' }
+    ];
+
+    // Scenic sky-ring highways linking island IDs (rings auto-align along each leg)
+    const SKY_ROUTES = [
+      [3, 7], [7, 8], [7, 9], [8, 10], [9, 10], [10, 11], [11, 12],
+      [6, 13], [13, 14], [14, 15], [15, 16], [14, 17], [17, 18], [15, 18],
+      [5, 19], [19, 20], [20, 21], [21, 22], [20, 23], [23, 24], [21, 24],
+      [0, 25], [25, 26], [25, 27], [26, 28], [27, 28], [26, 29], [27, 30],
+      [14, 31], [31, 32], [11, 32], [20, 33], [33, 34], [10, 34]
+    ];
+
+    // 18 broad exploration updraft thermals spanning the outer archipelago
+    const EXTRA_THERMALS = [
+      { x: 0,    z: -375, yMin: -20, yMax: 120, radius: 24, strength: 17 },
+      { x: -90,  z: -615, yMin: 10,  yMax: 150, radius: 25, strength: 18 },
+      { x: 85,   z: -675, yMin: 20,  yMax: 165, radius: 26, strength: 18 },
+      { x: 45,   z: -865, yMin: 35,  yMax: 185, radius: 28, strength: 19 },
+      { x: 195,  z: -95,  yMin: -25, yMax: 95,  radius: 24, strength: 16 },
+      { x: 375,  z: -210, yMin: -15, yMax: 110, radius: 25, strength: 17 },
+      { x: 565,  z: -205, yMin: -10, yMax: 125, radius: 26, strength: 18 },
+      { x: 575,  z: -45,  yMin: -25, yMax: 105, radius: 24, strength: 16 },
+      { x: -220, z: -105, yMin: -25, yMax: 95,  radius: 24, strength: 16 },
+      { x: -395, z: -215, yMin: -15, yMax: 110, radius: 25, strength: 17 },
+      { x: -575, z: -225, yMin: -10, yMax: 125, radius: 26, strength: 18 },
+      { x: -575, z: -45,  yMin: -25, yMax: 105, radius: 24, strength: 16 },
+      { x: -95,  z: 195,  yMin: -32, yMax: 85,  radius: 25, strength: 16 },
+      { x: 135,  z: 195,  yMin: -32, yMax: 85,  radius: 25, strength: 16 },
+      { x: 0,    z: 285,  yMin: -32, yMax: 90,  radius: 27, strength: 17 },
+      { x: 315,  z: -445, yMin: 0,   yMax: 145, radius: 26, strength: 18 },
+      { x: -315, z: -445, yMin: 0,   yMax: 145, radius: 26, strength: 18 },
+      { x: 535,  z: -660, yMin: 20,  yMax: 170, radius: 28, strength: 19 }
+    ];
+
+    // ==================== PATCH STATE ====================
+    const exp = {
+      modeIdx: 0, // CHILL (EASY) by default
+      worldExpanded: false,
+      mapOpen: false,
+      prevModeBeforeMap: 'PLAYING',
+      currentRegion: '',
+      regionTimer: 0,
+      toastTimer: 0,
+      rescueCooldown: 0,
+      keys: { up: false, down: false, left: false, right: false, brake: false, boost: false },
+      thermalVisuals: [],
+      floatingRings: [],
+      outerClouds: null,
+      refCloudMat: null,
+      ui: {}
+    };
+
+    const _fwd = new THREE.Vector3();
+    const _vTmp = new THREE.Vector3();
+
+    // ==================== 1. EXPAND HUGE WORLD BEFORE afterInit ====================
+    function expandArchipelago() {
+      if (exp.worldExpanded) return;
+      exp.worldExpanded = true;
+
+      const scene = app.three.scene;
+      const st = app.state;
+      if (!scene) return;
+
+      const byId = new Map();
+      for (const isl of st.islands) byId.set(isl.id, isl);
+
+      // Build & register all 28 new islands + beacons
+      for (const spec of EXTRA_ISLANDS) {
+        const built = app.factories.createIsland(spec);
+        scene.add(built.group);
+        let beaconObj = null;
+        if (spec.hasBeacon) {
+          beaconObj = app.factories.createBeacon(spec);
+          beaconObj.position.set(spec.x, built.topY + 0.14, spec.z);
+          scene.add(beaconObj);
+        }
+        const entry = { ...spec, ...built, beaconActivated: false, beaconObj };
+        st.islands.push(entry);
+        byId.set(spec.id, entry);
+      }
+
+      // Build scenic wind-ring highways & golden feathers between islands
+      let featherIdx = st.collectibles.length;
+      for (let rIdx = 0; rIdx < SKY_ROUTES.length; rIdx++) {
+        const [idA, idB] = SKY_ROUTES[rIdx];
+        const a = byId.get(idA), b = byId.get(idB);
+        if (!a || !b) continue;
+
+        const dx = b.x - a.x, dz = b.z - a.z;
+        const yaw = Math.atan2(dx, dz);
+
+        // Ring positioned cleanly along the midpoint with slight scenic arc lift
+        const rx = (a.x + b.x) * 0.5;
+        const ry = (a.topY + b.topY) * 0.5 + 10;
+        const rz = (a.z + b.z) * 0.5;
+        const ringSpec = { x: rx, y: ry, z: rz, yaw, radius: 7.4 }; // Extra-generous exploration rings!
+        const rMesh = app.factories.createRing(ringSpec);
+        scene.add(rMesh);
+        st.rings.push({ ...ringSpec, pos: new THREE.Vector3(rx, ry, rz), used: false, pulse: 0, mesh: rMesh });
+
+        // Golden feather leading into the ring
+        const fx = a.x + dx * 0.34;
+        const fy = a.topY + (b.topY - a.topY) * 0.34 + 9;
+        const fz = a.z + dz * 0.34;
+        const fMesh = app.factories.createFeather({ x: fx, y: fy, z: fz });
+        scene.add(fMesh);
+        st.collectibles.push({ pos: new THREE.Vector3(fx, fy, fz), collected: false, phase: featherIdx++ * 0.85, mesh: fMesh });
+      }
+
+      // Add celebratory peak feathers above landmark islands
+      for (const spec of EXTRA_ISLANDS) {
+        if (!spec.landmark) continue;
+        const fx = spec.x, fy = spec.y + 11.5, fz = spec.z;
+        const fMesh = app.factories.createFeather({ x: fx, y: fy, z: fz });
+        scene.add(fMesh);
+        st.collectibles.push({ pos: new THREE.Vector3(fx, fy, fz), collected: false, phase: featherIdx++ * 0.85, mesh: fMesh });
+      }
+    }
+
+    // ==================== 2. LANDMARKS, OUTER THERMALS & INFINITE SKY SCALING ====================
+    function buildLandmarksAndOuterWorld(scene) {
+      // Extend camera view distance for the huge map
+      const cam = app.three.camera;
+      if (cam) {
+        cam.far = 2600;
+        cam.updateProjectionMatrix();
+      }
+
+      // Scale Scenic Sky Dome, Cloud Sea & Stars to cover the massive archipelago seamlessly
+      scene.traverse((obj) => {
+        if (obj.isMesh && obj.material?.isShaderMaterial && obj.material.uniforms) {
+          const u = obj.material.uniforms;
+          if (u.uZenithColor && u.uSunDir) {
+            obj.scale.setScalar(2.4);
+          } else if (u.uTopColor && u.uLowColor) {
+            obj.scale.set(2.9, 1, 2.9);
+          }
+        }
+        if (obj.isPoints && obj.geometry?.attributes?.position?.count > 400 && obj.material?.fog === false) {
+          obj.scale.setScalar(2.3);
+        }
+        if (obj.isInstancedMesh && obj.geometry?.type === 'IcosahedronGeometry' && obj.material?.transparent && !exp.refCloudMat) {
+          exp.refCloudMat = obj.material;
+        }
+      });
+
+      // Outer archipelago billowing cloud mounds (1 InstancedMesh draw call)
+      const puffCount = 190;
+      const puffGeo = new THREE.IcosahedronGeometry(1, 1);
+      const puffMat = new THREE.MeshLambertMaterial({
+        color: 0xffffff, flatShading: true, transparent: true, opacity: 0.88
+      });
+      const outerClouds = new THREE.InstancedMesh(puffGeo, puffMat, puffCount);
+      const dummy = new THREE.Object3D();
+      const floorY = app.config.cloudFloor;
+      let seed = 8821;
+      const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+
+      for (let i = 0; i < puffCount; i++) {
+        const ang = rand() * Math.PI * 2;
+        const dist = 420 + Math.sqrt(rand()) * 820;
+        dummy.position.set(Math.cos(ang) * dist, floorY - 2 + rand() * 5, -180 + Math.sin(ang) * dist);
+        dummy.rotation.set(0, rand() * Math.PI, 0);
+        dummy.scale.set(20 + rand() * 34, 4.5 + rand() * 7, 18 + rand() * 30);
+        dummy.updateMatrix();
+        outerClouds.setMatrixAt(i, dummy.matrix);
+      }
+      outerClouds.instanceMatrix.needsUpdate = true;
+      scene.add(outerClouds);
+      exp.outerClouds = outerClouds;
+
+      // Iconic distant silhouettes on landmark islands (keeps center landing pads 100% open)
+      const stoneMat = new THREE.MeshLambertMaterial({ color: 0xd8cfc2, flatShading: true });
+      const darkStoneMat = new THREE.MeshLambertMaterial({ color: 0x6c757d, flatShading: true });
+      const crystalMat = new THREE.MeshLambertMaterial({ color: 0x4deeea, emissive: 0x115e6e, flatShading: true });
+      const goldHaloMat = new THREE.MeshLambertMaterial({ color: 0xffd54f, emissive: 0x7a5200 });
+
+      for (const spec of EXTRA_ISLANDS) {
+        if (!spec.landmark) continue;
+        const grp = new THREE.Group();
+        grp.position.set(spec.x, spec.y, spec.z);
+
+        if (spec.landmark === 'arch') {
+          // Grand stone sky-arch framing the island edge (tall enough to swoop through!)
+          const archR = spec.radius * 0.56;
+          const arch = new THREE.Mesh(new THREE.TorusGeometry(archR, 1.35, 7, 18, Math.PI), stoneMat);
+          arch.rotation.y = spec.id * 0.9;
+          grp.add(arch);
+        } else if (spec.landmark === 'spire') {
+          // Glowing crystal obelisk on outer rim
+          const rim = spec.radius * 0.72;
+          const base = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 2.5, 4, 6), darkStoneMat);
+          base.position.set(rim, 2, 0);
+          const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(2.8, 0), crystalMat);
+          crystal.scale.set(0.75, 2.6, 0.75);
+          crystal.position.set(rim, 10.5, 0);
+          grp.add(base, crystal);
+        } else if (spec.landmark === 'monolith') {
+          // Ring of 4 standing stones around perimeter + slowly spinning sky ring overhead
+          for (let k = 0; k < 4; k++) {
+            const a = (k / 4) * Math.PI * 2 + 0.4;
+            const pillar = new THREE.Mesh(new THREE.BoxGeometry(1.9, 9.5, 1.9), darkStoneMat);
+            pillar.position.set(Math.cos(a) * (spec.radius * 0.78), 4.7, Math.sin(a) * (spec.radius * 0.78));
+            pillar.rotation.y = -a;
+            grp.add(pillar);
+          }
+          const halo = new THREE.Mesh(new THREE.TorusGeometry(spec.radius * 0.52, 0.42, 7, 24), crystalMat);
+          halo.position.y = 17;
+          halo.rotation.x = Math.PI * 0.5;
+          grp.add(halo);
+          exp.floatingRings.push({ mesh: halo, baseY: 17, speed: 0.45 });
+        } else if (spec.landmark === 'citadel') {
+          // Colonnade of ancient columns + high golden sky-crown visible across the whole map
+          const count = 8;
+          for (let k = 0; k < count; k++) {
+            const a = (k / count) * Math.PI * 2;
+            const col = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.25, 12, 7), stoneMat);
+            col.position.set(Math.cos(a) * (spec.radius * 0.80), 6, Math.sin(a) * (spec.radius * 0.80));
+            grp.add(col);
+          }
+          const crown = new THREE.Mesh(new THREE.TorusGeometry(spec.radius * 0.58, 0.75, 8, 28), goldHaloMat);
+          crown.position.y = 24;
+          crown.rotation.x = Math.PI * 0.5;
+          grp.add(crown);
+          exp.floatingRings.push({ mesh: crown, baseY: 24, speed: 0.35 });
+        }
+        scene.add(grp);
+      }
+
+      // Visual columns + rising rings for the 18 outer thermals
+      const colMat = new THREE.MeshBasicMaterial({
+        color: 0xb2f5ea, transparent: true, opacity: 0.07, side: THREE.DoubleSide, depthWrite: false
+      });
+      const bandMat = new THREE.MeshBasicMaterial({
+        color: 0xe0ffff, transparent: true, opacity: 0.26, depthWrite: false
+      });
+      for (const th of EXTRA_THERMALS) {
+        const h = th.yMax - th.yMin;
+        const grp = new THREE.Group();
+        grp.position.set(th.x, th.yMin, th.z);
+        const cyl = new THREE.Mesh(new THREE.CylinderGeometry(th.radius * 0.7, th.radius * 0.9, h, 12, 1, true), colMat);
+        cyl.position.y = h * 0.5;
+        grp.add(cyl);
+
+        const bands = [];
+        for (let i = 0; i < 5; i++) {
+          const b = new THREE.Mesh(new THREE.TorusGeometry(th.radius * 0.56, 0.22, 6, 18), bandMat);
+          b.rotation.x = Math.PI * 0.5;
+          b.userData.phase = i / 5;
+          grp.add(b);
+          bands.push(b);
+        }
+        scene.add(grp);
+        exp.thermalVisuals.push({ th, h, bands });
+      }
+    }
+
+    // ==================== 3. EASY FLIGHT PHYSICS, CRASH PROTECTION & OUTER THERMALS ====================
+    function isParkedOrRolling(g) {
+      for (const isl of app.state.islands) {
+        const dx = g.position.x - isl.x, dz = g.position.z - isl.z;
+        if (dx * dx + dz * dz <= (isl.radius + 1.0) * (isl.radius + 1.0)) {
+          if (Math.abs(g.position.y - (isl.topY + 0.55)) < 0.75 && Math.abs(g.velocity.y) < 0.8) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function applyExplorationPhysics(dt) {
+      const st = app.state, g = st.glider;
+      const playing = st.mode === 'PLAYING' || st.mode === '__OVERHAUL__';
+      if (!playing) return;
+
+      const mode = MODES[exp.modeIdx];
+      const onGround = isParkedOrRolling(g);
+
+      // 1. Apply outer exploration thermals in ALL difficulty modes
+      if (!onGround) {
+        for (let i = 0; i < EXTRA_THERMALS.length; i++) {
+          const th = EXTRA_THERMALS[i];
+          if (g.position.y < th.yMin || g.position.y > th.yMax) continue;
+          const dx = g.position.x - th.x, dz = g.position.z - th.z;
+          const d2 = dx * dx + dz * dz, r2 = th.radius * th.radius;
+          if (d2 < r2) {
+            const radial = 1 - d2 / r2;
+            const topFade = THREE.MathUtils.clamp((th.yMax - g.position.y) / 16, 0, 1);
+            g.velocity.y += th.strength * radial * topFade * 1.45 * dt;
+          }
+        }
+      }
+
+      if (mode.id === 'SIM') return;
+
+      // 2. Cloud-Floor Updraft Rescue (no more falling to your death!)
+      const safeFloor = app.config.cloudFloor + 16; // y = -24
+      if (g.position.y < safeFloor) {
+        const depth = THREE.MathUtils.clamp((safeFloor - g.position.y) / 14, 0.15, 1.5);
+        g.velocity.y = Math.max(g.velocity.y + (36 + 26 * depth) * dt, 14);
+        g.euler.x = Math.max(g.euler.x, 0.14);
+        if (exp.rescueCooldown <= 0) {
+          showToast('Cloud Sea Updraft Lift!', 1.5);
+          exp.rescueCooldown = 3.5;
+        }
+      }
+
+      if (onGround) return;
+
+      // 3. Anti-Stall, Gentle Climb Lift & Shift Glide Boost
+      _fwd.set(0, 0, -1).applyEuler(g.euler);
+      const speed = g.velocity.length();
+
+      if (!exp.keys.brake) {
+        // Effortless cruise floor so you never stall out
+        const targetMin = exp.keys.boost && mode.boostSpeed > 0 ? mode.boostSpeed : mode.minSpeed;
+        if (speed < targetMin) {
+          const accel = exp.keys.boost ? 28 : 16;
+          g.velocity.addScaledVector(_fwd, Math.min(targetMin - speed, accel * dt));
+        }
+
+        // Gentle upward lift so pitching up climbs easily to tall alpine islands
+        const climbBonus = g.euler.x > 0.04 ? g.euler.x * 13.5 : 0;
+        const boostClimb = exp.keys.boost ? 3.5 : 0;
+        g.velocity.y += (mode.climbLift + climbBonus + boostClimb) * dt;
+
+        // Soften downward plummeting when gliding level
+        if (g.euler.x > -0.15 && g.velocity.y < -3.2) {
+          g.velocity.y += mode.sinkCushion * dt;
+        }
+      }
+
+      // 4. Smooth Auto-Leveling & Comfortable Pitch Guard
+      if (mode.autoLevel > 0 && !exp.keys.left && !exp.keys.right) {
+        g.euler.z *= Math.exp(-mode.autoLevel * dt);
+      }
+      if (mode.id === 'CHILL') {
+        g.euler.x = THREE.MathUtils.clamp(g.euler.x, -0.78, 0.72);
+        g.euler.z = THREE.MathUtils.clamp(g.euler.z, -0.95, 0.95);
+        // Calm harsh crosswind sideways drift while keeping the forward glide responsive
+        if (mode.calmWind) {
+          const horizSpd = Math.hypot(g.velocity.x, g.velocity.z);
+          if (horizSpd > 8) {
+            const desiredX = -Math.sin(g.euler.y) * horizSpd;
+            const desiredZ = -Math.cos(g.euler.y) * horizSpd;
+            g.velocity.x += (desiredX - g.velocity.x) * Math.min(1, 3.2 * dt);
+            g.velocity.z += (desiredZ - g.velocity.z) * Math.min(1, 3.2 * dt);
+          }
+        }
+      }
+
+      // 5. Generous Golden Feather Magnet
+      if (mode.featherMagnet > 0) {
+        const magSq = mode.featherMagnet * mode.featherMagnet;
+        for (let i = 0; i < st.collectibles.length; i++) {
+          const c = st.collectibles[i];
+          if (c.collected) continue;
+          if (g.position.distanceToSquared(c.mesh.position) < magSq) {
+            c.mesh.position.lerp(g.position, Math.min(1, 9 * dt));
+          }
+        }
+      }
+
+      // 6. Soft Landing Cushion & Cliff Bumper
+      for (let i = 0; i < st.islands.length; i++) {
+        const isl = st.islands[i];
+        const dx = g.position.x - isl.x, dz = g.position.z - isl.z;
+        const horiz = Math.hypot(dx, dz);
+
+        // Landing Approach Auto-Cushion: guarantees smooth touchdowns on island plateaus
+        if (mode.landAssist && horiz <= isl.radius + 3.2) {
+          const h = g.position.y - isl.topY;
+          if (h > 0 && h < 9.5 && g.velocity.y < 0.5) {
+            const k = 1 - h / 9.5;
+            // Cap sink speed safely under Patch 1's 10.5 m/s crash threshold
+            if (g.velocity.y < -5.2) {
+              g.velocity.y += (-4.6 - g.velocity.y) * Math.min(1, (6 + 8 * k) * dt);
+            }
+            // Gently level wings & nose for landing
+            g.euler.z *= Math.exp(-(3.5 + 5 * k) * dt);
+            g.euler.x = THREE.MathUtils.clamp(g.euler.x, -0.30, 0.34);
+            // Bleed excessive speed smoothly when close to grass or holding airbrake
+            const curSpd = g.velocity.length();
+            if (curSpd > 25 && (h < 5.5 || exp.keys.brake)) {
+              g.velocity.multiplyScalar(Math.max(0.86, 1 - 1.9 * dt));
+            }
+          }
+        }
+
+        // Cliff Soft Bumper: deflect gently outward & upward instead of crashing into rock walls
+        if (mode.cliffBumper && g.position.y < isl.topY - 0.25 && g.position.y > isl.topY - 2.2 - isl.height) {
+          const rAtY = g.position.y >= isl.topY - 2.2
+            ? isl.radius
+            : isl.radius * 0.95 * ((g.position.y - (isl.topY - 2.2 - isl.height)) / isl.height);
+          const buffer = rAtY + 4.4;
+          if (horiz < buffer) {
+            const nx = horiz > 0.01 ? dx / horiz : 1;
+            const nz = horiz > 0.01 ? dz / horiz : 0;
+            const inward = -(g.velocity.x * nx + g.velocity.z * nz);
+            if (inward > 0) {
+              g.velocity.x += nx * (inward + 9.5);
+              g.velocity.z += nz * (inward + 9.5);
+            }
+            g.velocity.y = Math.max(g.velocity.y, 7.5);
+            if (horiz < rAtY + 2.2) {
+              g.position.x = isl.x + nx * (rAtY + 2.5);
+              g.position.z = isl.z + nz * (rAtY + 2.5);
+            }
+          }
+        }
+      }
+    }
+
+    // ==================== 4. INTERACTIVE WORLD MAP & FAST TRAVEL ====================
+    const MAP_BOUNDS = { minX: -820, maxX: 820, minZ: -1040, maxZ: 560 };
+
+    function worldToMap(x, z, w, h) {
+      const pad = 28;
+      const u = (x - MAP_BOUNDS.minX) / (MAP_BOUNDS.maxX - MAP_BOUNDS.minX);
+      const v = (z - MAP_BOUNDS.minZ) / (MAP_BOUNDS.maxZ - MAP_BOUNDS.minZ);
+      return { mx: pad + u * (w - pad * 2), my: pad + v * (h - pad * 2) };
+    }
+
+    function toggleWorldMap(force) {
+      const next = typeof force === 'boolean' ? force : !exp.mapOpen;
+      if (next === exp.mapOpen) return;
+      exp.mapOpen = next;
+      exp.ui.mapModal.classList.toggle('open', next);
+
+      if (next) {
+        if (app.state.mode === 'PLAYING' || app.state.mode === '__OVERHAUL__') {
+          exp.prevModeBeforeMap = 'PLAYING';
+          app.state.mode = 'MAP_PAUSED';
+        } else {
+          exp.prevModeBeforeMap = app.state.mode;
+        }
+        renderWorldMap();
+      } else {
+        if (app.state.mode === 'MAP_PAUSED') {
+          app.state.mode = exp.prevModeBeforeMap || 'PLAYING';
+        }
+      }
+    }
+
+    function fastTravelToIsland(isl) {
+      const st = app.state, g = st.glider;
+      // Pick nearest unlit beacon to face toward after warp
+      let target = null, bestD = Infinity;
+      for (const cand of st.islands) {
+        if (cand === isl || !cand.hasBeacon || cand.beaconActivated) continue;
+        const d = Math.hypot(cand.x - isl.x, cand.z - isl.z);
+        if (d < bestD) { bestD = d; target = cand; }
+      }
+      const yaw = target ? Math.atan2(-(target.x - isl.x), -(target.z - isl.z)) : 0;
+
+      g.position.set(isl.x, isl.topY + 16, isl.z);
+      g.euler.set(0.04, yaw, 0, 'YXZ');
+      _fwd.set(0, 0, -1).applyEuler(g.euler);
+      g.velocity.copy(_fwd).multiplyScalar(27);
+      g.velocity.y = 3.2;
+      g.mesh.position.copy(g.position);
+      g.mesh.rotation.copy(g.euler);
+      st.speed = g.velocity.length();
+      st.landedIsland = null;
+      st.mode = 'PLAYING';
+      exp.prevModeBeforeMap = 'PLAYING';
+
+      const banner = document.getElementById('banner');
+      if (banner) banner.classList.add('hidden');
+      toggleWorldMap(false);
+      showToast(`Fast-Traveled above Island #${isl.id + 1}!`, 2.0);
+    }
+
+    function renderWorldMap() {
+      const canvas = exp.ui.mapCanvas;
+      if (!canvas) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(300, Math.round(rect.width));
+      const h = Math.max(260, Math.round(rect.height));
+      if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+        canvas.width = w * dpr;
+        canvas.height = h * dpr;
+      }
+
+      const ctx = canvas.getContext('2d');
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const scaleX = (w - 56) / (MAP_BOUNDS.maxX - MAP_BOUNDS.minX);
+
+      // Subtle coordinate grid
+      ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+      ctx.lineWidth = 1;
+      for (let gx = -600; gx <= 600; gx += 300) {
+        const p = worldToMap(gx, 0, w, h);
+        ctx.beginPath(); ctx.moveTo(p.mx, 0); ctx.lineTo(p.mx, h); ctx.stroke();
+      }
+      for (let gz = -900; gz <= 400; gz += 300) {
+        const p = worldToMap(0, gz, w, h);
+        ctx.beginPath(); ctx.moveTo(0, p.my); ctx.lineTo(w, p.my); ctx.stroke();
+      }
+
+      // Region halos & labels
+      for (let i = 0; i < REGIONS.length - 1; i++) {
+        const reg = REGIONS[i];
+        const { mx, my } = worldToMap(reg.x, reg.z, w, h);
+        ctx.fillStyle = reg.tint;
+        ctx.beginPath();
+        ctx.arc(mx, my, reg.r * scaleX, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.45)';
+        ctx.font = '600 10px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(reg.name.toUpperCase(), mx, my - reg.r * scaleX * 0.68);
+      }
+
+      // Thermals (soft cyan rings)
+      ctx.strokeStyle = 'rgba(77, 238, 234, 0.35)';
+      ctx.lineWidth = 1.2;
+      for (const th of EXTRA_THERMALS) {
+        const { mx, my } = worldToMap(th.x, th.z, w, h);
+        ctx.beginPath();
+        ctx.arc(mx, my, Math.max(3, th.radius * scaleX), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Wind rings (subtle blue ticks)
+      ctx.fillStyle = 'rgba(56, 232, 255, 0.45)';
+      for (const r of app.state.rings) {
+        const { mx, my } = worldToMap(r.x, r.z, w, h);
+        ctx.fillRect(mx - 1.5, my - 1.5, 3, 3);
+      }
+
+      // Uncollected golden feathers
+      ctx.fillStyle = 'rgba(255, 213, 79, 0.72)';
+      for (const c of app.state.collectibles) {
+        if (c.collected) continue;
+        const { mx, my } = worldToMap(c.pos.x, c.pos.z, w, h);
+        ctx.beginPath(); ctx.arc(mx, my, 1.8, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // Islands (clickable for Fast Travel)
+      const st = app.state;
+      for (const isl of st.islands) {
+        const { mx, my } = worldToMap(isl.x, isl.z, w, h);
+        const rad = Math.max(4.5, isl.radius * scaleX * 1.15);
+
+        ctx.beginPath();
+        ctx.arc(mx, my, rad, 0, Math.PI * 2);
+        if (!isl.hasBeacon) {
+          ctx.fillStyle = '#8bc34a';
+        } else if (isl.beaconActivated) {
+          ctx.fillStyle = '#52ffaa';
+        } else {
+          ctx.fillStyle = '#ffab40';
+        }
+        ctx.fill();
+        ctx.strokeStyle = isl.landmark ? '#ffffff' : 'rgba(255,255,255,0.45)';
+        ctx.lineWidth = isl.landmark ? 1.8 : 1;
+        ctx.stroke();
+      }
+
+      // Player glider chevron
+      const g = st.glider;
+      const gp = worldToMap(g.position.x, g.position.z, w, h);
+      ctx.save();
+      ctx.translate(gp.mx, gp.my);
+      ctx.rotate(-g.euler.y);
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#0d1f33';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, -9);
+      ctx.lineTo(6.5, 7);
+      ctx.lineTo(0, 3.5);
+      ctx.lineTo(-6.5, 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.restore();
+
+      const totalB = st.islands.filter(i => i.hasBeacon).length;
+      if (exp.ui.mapStats) {
+        exp.ui.mapStats.textContent = `Beacons ${st.beacons}/${totalB} · Feathers ${st.feathers}/${st.collectibles.length} · Alt ${Math.round(g.position.y)}m`;
+      }
+    }
+
+    // ==================== 5. UI & REGION DISCOVERY ====================
+    function buildExplorationUI() {
+      let dock = document.getElementById('cam-dock') || document.getElementById('wx-fallback-dock');
+      if (!dock) {
+        dock = document.createElement('div');
+        dock.id = 'exp-fallback-dock';
+        document.body.appendChild(dock);
+      }
+
+      const modeBtn = document.createElement('button');
+      modeBtn.className = 'exp-pill chill';
+      modeBtn.id = 'btn-diff';
+      modeBtn.title = 'Cycle Difficulty: Chill (Very Easy) / Assisted / Classic Sim (E)';
+      modeBtn.innerHTML = `<span class="exp-dot" id="exp-mode-dot"></span><span>MODE: <b id="exp-mode-lbl">CHILL (EASY)</b> [E]</span>`;
+      modeBtn.addEventListener('click', (e) => { e.stopPropagation(); cycleDifficulty(); });
+
+      const mapBtn = document.createElement('button');
+      mapBtn.className = 'exp-pill';
+      mapBtn.id = 'btn-map';
+      mapBtn.title = 'Open World Map & Fast Travel (Tab)';
+      mapBtn.innerHTML = `<span>🗺️ WORLD MAP <b>[TAB]</b></span>`;
+      mapBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleWorldMap(); });
+
+      dock.prepend(mapBtn);
+      dock.prepend(modeBtn);
+
+      exp.ui.modeBtn = modeBtn;
+      exp.ui.modeDot = document.getElementById('exp-mode-dot');
+      exp.ui.modeLbl = document.getElementById('exp-mode-lbl');
+
+      // Region discovery banner
+      const regEl = document.createElement('div');
+      regEl.id = 'exp-region';
+      regEl.innerHTML = `<div class="r-kicker">Exploring</div><div class="r-name" id="exp-reg-name">Starter Atoll</div>`;
+      document.body.appendChild(regEl);
+      exp.ui.region = regEl;
+      exp.ui.regName = document.getElementById('exp-reg-name');
+
+      // Toast
+      const toast = document.createElement('div');
+      toast.id = 'exp-toast';
+      document.body.appendChild(toast);
+      exp.ui.toast = toast;
+
+      // World Map Modal
+      const modal = document.createElement('div');
+      modal.id = 'exp-map-modal';
+      modal.innerHTML = `
+        <div id="exp-map-card">
+          <div id="exp-map-head">
+            <div>
+              <h2>Sky Archipelago World Map</h2>
+              <span id="exp-map-stats">Click any island to Fast Travel above it</span>
+            </div>
+            <button id="exp-map-close">Close [Tab]</button>
+          </div>
+          <canvas id="exp-map-canvas"></canvas>
+          <div id="exp-map-foot">
+            <div class="exp-leg">
+              <span><i style="background:#ffab40"></i>Unlit Beacon</span>
+              <span><i style="background:#52ffaa"></i>Lit Beacon</span>
+              <span><i style="background:#ffd54f"></i>Feather</span>
+              <span><i style="border:1.5px solid #4deeea"></i>Thermal</span>
+            </div>
+            <span>Click any island to Fast-Travel</span>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+      exp.ui.mapModal = modal;
+      exp.ui.mapCanvas = document.getElementById('exp-map-canvas');
+      exp.ui.mapStats = document.getElementById('exp-map-stats');
+
+      document.getElementById('exp-map-close').addEventListener('click', () => toggleWorldMap(false));
+      modal.addEventListener('click', (e) => { if (e.target === modal) toggleWorldMap(false); });
+
+      exp.ui.mapCanvas.addEventListener('click', (e) => {
+        const rect = exp.ui.mapCanvas.getBoundingClientRect();
+        const cx = e.clientX - rect.left;
+        const cy = e.clientY - rect.top;
+        let best = null, bestDist = 26;
+        for (const isl of app.state.islands) {
+          const { mx, my } = worldToMap(isl.x, isl.z, rect.width, rect.height);
+          const d = Math.hypot(mx - cx, my - cy);
+          if (d < bestDist) { bestDist = d; best = isl; }
+        }
+        if (best) fastTravelToIsland(best);
+      });
+
+      updateHintText();
+    }
+
+    function updateHintText() {
+      const hint = document.getElementById('hint');
+      if (!hint) return;
+      const m = MODES[exp.modeIdx];
+      hint.textContent = m.id === 'CHILL'
+        ? 'CHILL MODE · W/S Climb/Dive · A/D Turn · Shift Glide Boost · Space Airbrake · Tab World Map · E Difficulty · T Sky'
+        : 'W/S Pitch · A/D Bank · Space Airbrake · Shift Tuck · Tab Map · E Difficulty · C Cam · T Sky · R Restart';
+    }
+
+    function showToast(msg, sec = 2.0) {
+      if (!exp.ui.toast) return;
+      exp.ui.toast.textContent = msg;
+      exp.ui.toast.classList.add('show');
+      exp.toastTimer = sec;
+    }
+
+    function cycleDifficulty() {
+      exp.modeIdx = (exp.modeIdx + 1) % MODES.length;
+      const m = MODES[exp.modeIdx];
+      exp.ui.modeBtn.className = `exp-pill ${m.cls}`;
+      exp.ui.modeDot.style.background = m.dot;
+      exp.ui.modeDot.style.color = m.dot;
+      exp.ui.modeLbl.textContent = m.label;
+      updateHintText();
+      showToast(`${m.label}: ${m.desc}`, 2.8);
+    }
+
+    function checkRegionDiscovery() {
+      const g = app.state.glider.position;
+      let found = 'Skyring Frontier';
+      for (let i = 0; i < REGIONS.length - 1; i++) {
+        const r = REGIONS[i];
+        if (Math.hypot(g.x - r.x, g.z - r.z) <= r.r) { found = r.name; break; }
+      }
+      if (found !== exp.currentRegion) {
+        exp.currentRegion = found;
+        if (app.state.mode === 'PLAYING' && exp.ui.regName) {
+          exp.ui.regName.textContent = found;
+          exp.ui.region.classList.add('show');
+          exp.regionTimer = 3.2;
+        }
+      }
+    }
+
+    // ==================== LIFECYCLE HOOKS ====================
+    // Hook into the very first reset(false) inside boot() so all 28 new islands,
+    // 34 new rings & 47 new feathers exist BEFORE Patch 1 & Patch 3 run afterInit!
+    app.on('onReset', () => {
+      expandArchipelago();
+      exp.currentRegion = 'Starter Atoll';
+    });
+
+    app.on('afterInit', () => {
+      buildLandmarksAndOuterWorld(app.three.scene);
+      buildExplorationUI();
+
+      // Update opening banner to reflect the new open-world exploration focus
+      const sub = document.getElementById('b-sub');
+      if (sub) {
+        sub.textContent = 'Explore 6 sky regions & 35 islands. Chill Mode is ON (crash-proof + Shift boost). Press [Tab] for World Map or [E] for Sim Mode.';
+      }
+
+      const onKey = (down) => (e) => {
+        const c = e.code;
+        if (c === 'KeyW' || c === 'ArrowUp') exp.keys.up = down;
+        if (c === 'KeyS' || c === 'ArrowDown') exp.keys.down = down;
+        if (c === 'KeyA' || c === 'ArrowLeft') exp.keys.left = down;
+        if (c === 'KeyD' || c === 'ArrowRight') exp.keys.right = down;
+        if (c === 'Space') exp.keys.brake = down;
+        if (c === 'ShiftLeft' || c === 'ShiftRight') exp.keys.boost = down;
+
+        if (down && !e.repeat) {
+          if (c === 'KeyE') cycleDifficulty();
+          if (c === 'Tab') { e.preventDefault(); toggleWorldMap(); }
+          if (c === 'Escape' && exp.mapOpen) toggleWorldMap(false);
+        }
+      };
+      addEventListener('keydown', onKey(true));
+      addEventListener('keyup', onKey(false));
+      addEventListener('blur', () => {
+        exp.keys.up = exp.keys.down = exp.keys.left = exp.keys.right = exp.keys.brake = exp.keys.boost = false;
+      });
+    });
+
+    // Last-resort crash shield in CHILL mode so exploration never gets interrupted
+    app.on('onCrash', () => {
+      if (!MODES[exp.modeIdx].crashProof) return;
+      const st = app.state, g = st.glider;
+      st.mode = 'PLAYING';
+      st.crashReason = '';
+      g.position.y = Math.max(g.position.y + 6, -12);
+      g.euler.x = 0.16;
+      g.euler.z = 0;
+      _fwd.set(0, 0, -1).applyEuler(g.euler);
+      g.velocity.copy(_fwd).multiplyScalar(25);
+      g.velocity.y = 8;
+      st.speed = g.velocity.length();
+      const banner = document.getElementById('banner');
+      if (banner) banner.classList.add('hidden');
+      showToast('Gentle Updraft Rescue!', 1.8);
+    });
+
+    app.on('beforeUpdate', ({ dt }) => {
+      applyExplorationPhysics(dt);
+    });
+
+    app.on('afterUpdate', ({ dt, state }) => {
+      const t = state.elapsed;
+
+      // Keep long scenic visibility across the huge world while preserving Weather fog mood
+      if (app.three.scene?.fog) {
+        app.three.scene.fog.far = Math.max(app.three.scene.fog.far, 780);
+      }
+
+      // Sync outer cloud puffs tint with Patch 4 Weather transitions
+      if (exp.outerClouds && exp.refCloudMat) {
+        exp.outerClouds.material.color.copy(exp.refCloudMat.color);
+      }
+
+      // Animate outer thermal rings & floating monolith/citadel sky-crowns
+      for (let i = 0; i < exp.thermalVisuals.length; i++) {
+        const tv = exp.thermalVisuals[i];
+        for (const b of tv.bands) {
+          const p = (b.userData.phase + t * 0.2) % 1;
+          b.position.y = p * tv.h;
+          b.scale.setScalar(0.7 + Math.sin(p * Math.PI) * 0.48);
+        }
+      }
+      for (let i = 0; i < exp.floatingRings.length; i++) {
+        const fr = exp.floatingRings[i];
+        fr.mesh.rotation.z = t * fr.speed;
+        fr.mesh.position.y = fr.baseY + Math.sin(t * 1.1 + i) * 1.2;
+      }
+
+      checkRegionDiscovery();
+
+      if (exp.rescueCooldown > 0) exp.rescueCooldown -= dt;
+      if (exp.toastTimer > 0) {
+        exp.toastTimer -= dt;
+        if (exp.toastTimer <= 0 && exp.ui.toast) exp.ui.toast.classList.remove('show');
+      }
+      if (exp.regionTimer > 0) {
+        exp.regionTimer -= dt;
+        if (exp.regionTimer <= 0 && exp.ui.region) exp.ui.region.classList.remove('show');
+      }
+      if (exp.mapOpen) renderWorldMap();
+    });
+  </script>
 </body>
 </html>
