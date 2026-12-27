@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Floating Island Glider</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #87c5eb; font-family: system-ui, -apple-system, sans-serif; user-select: none; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #hud { position: fixed; top: 14px; left: 16px; color: #fff; background: rgba(15, 28, 46, 0.48); padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.55; backdrop-filter: blur(4px); pointer-events: none; min-width: 158px; }
+    #hud b { font-weight: 600; color: #ffe082; }
+    #hint { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); color: rgba(255,255,255,0.92); background: rgba(15, 28, 46, 0.42); padding: 7px 14px; border-radius: 999px; font-size: 13px; letter-spacing: 0.2px; pointer-events: none; white-space: nowrap; }
+    #banner { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+    #banner .card { background: rgba(15, 28, 46, 0.72); color: #fff; padding: 22px 30px; border-radius: 14px; text-align: center; max-width: 420px; pointer-events: auto; cursor: pointer; backdrop-filter: blur(6px); box-shadow: 0 12px 32px rgba(0,0,0,0.25); }
+    #banner h1 { font-size: 26px; margin-bottom: 8px; letter-spacing: 0.5px; }
+    #banner p { font-size: 14px; opacity: 0.9; line-height: 1.5; margin-bottom: 12px; }
+    #banner .cta { font-size: 13px; color: #ffe082; font-weight: 600; }
+    #banner.hidden { display: none; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <div>Speed: <b id="h-spd">0</b> m/s</div>
+    <div>Altitude: <b id="h-alt">0</b> m</div>
+    <div>Feathers: <b id="h-fth">0/0</b></div>
+    <div>Beacons: <b id="h-bcn">0/0</b></div>
+  </div>
+  <div id="hint">W/S Climb/Dive · A/D Bank/Turn · Space Airbrake · R Restart</div>
+  <div id="banner"><div class="card" id="b-card"><h1 id="b-title">Floating Island Glider</h1><p id="b-sub">Ride wind rings, collect golden feathers, and land gently on beacon islands.</p><div class="cta" id="b-cta">Press [Space] or Click to Launch</div></div></div>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // ==================== LEVEL DATA (DETERMINISTIC) ====================
+    const WORLD_DATA = {
+      spawn: { x: 0, y: 46, z: -10, yaw: 0, pitch: -0.04 },
+      islands: [
+        { id: 0, x: 0, y: 40, z: 0, radius: 18, height: 22, hasBeacon: false },
+        { id: 1, x: 0, y: 32, z: -135, radius: 16, height: 24, hasBeacon: true },
+        { id: 2, x: 115, y: 48, z: -220, radius: 15, height: 26, hasBeacon: true },
+        { id: 3, x: -45, y: 62, z: -310, radius: 17, height: 30, hasBeacon: true },
+        { id: 4, x: -155, y: 24, z: -210, radius: 15, height: 22, hasBeacon: true },
+        { id: 5, x: -120, y: 12, z: -70, radius: 16, height: 20, hasBeacon: true },
+        { id: 6, x: 115, y: 28, z: -55, radius: 14, height: 25, hasBeacon: true }
+      ],
+      rings: [
+        { x: 0, y: 41, z: -68, yaw: 0, radius: 6.5 },
+        { x: 45, y: 40, z: -170, yaw: -0.85, radius: 6.5 },
+        { x: 82, y: 50, z: -198, yaw: -0.85, radius: 6.5 },
+        { x: 55, y: 56, z: -262, yaw: 1.05, radius: 6.5 },
+        { x: 5, y: 64, z: -290, yaw: 1.05, radius: 6.5 },
+        { x: -105, y: 44, z: -260, yaw: 2.25, radius: 6.5 },
+        { x: -145, y: 22, z: -140, yaw: 2.9, radius: 6.5 },
+        { x: -40, y: 22, z: -62, yaw: -1.55, radius: 6.5 },
+        { x: 42, y: 30, z: -58, yaw: -1.55, radius: 6.5 }
+      ],
+      feathers: [
+        [0, 41, -44], [0, 39, -98], [64, 46, -184], [115, 55, -220],
+        [30, 61, -276], [-45, 69, -310], [-80, 50, -280], [-130, 34, -235],
+        [-135, 21, -108], [-120, 19, -70], [0, 29, -60], [115, 35, -55]
+      ]
+    };
+
+    // ==================== GLOBAL NAMESPACE & CONFIG ====================
+    const app = window.GLIDER_APP = {
+      booted: false,
+      config: {
+        gravity: 22, baseSpeed: 28, minSpeed: 10, maxSpeed: 58, stallSpeed: 13.5,
+        liftFactor: 0.75, sinkRate: 4.0, drag: 0.14, brakeDrag: 1.45,
+        pitchRate: 1.45, rollRate: 2.4, turnRate: 1.55, maxPitch: 1.05, maxRoll: 1.1,
+        ringBoost: 16, ringLift: 11, cloudFloor: -40,
+        landingMaxSpeed: 24, landingMaxPitch: 0.48, landingMaxRoll: 0.55,
+        skyColor: 0x87c5eb, fogNear: 90, fogFar: 520
+      },
+      state: {
+        mode: 'MENU', score: 0, feathers: 0, beacons: 0, speed: 28, boostLift: 0, elapsed: 0,
+        landedIsland: null, crashReason: '',
+        glider: {
+          position: new THREE.Vector3(),
+          velocity: new THREE.Vector3(),
+          euler: new THREE.Euler(0, 0, 0, 'YXZ'),
+          mesh: null
+        },
+        islands: [], rings: [], collectibles: []
+      },
+      three: { THREE, scene: null, camera: null, renderer: null, clock: null },
+      hooks: {
+        beforeInit: [], afterInit: [], beforeUpdate: [], afterUpdate: [],
+        onRingPass: [], onFeatherCollect: [], onBeaconLand: [], onCrash: [], onReset: []
+      },
+      on(name, fn) { if (this.hooks[name]) this.hooks[name].push(fn); return this; },
+      emit(name, payload) { const list = this.hooks[name]; if (list) for (let i = 0; i < list.length; i++) list[i](payload); },
+      render: () => app.three.renderer.render(app.three.scene, app.three.camera),
+      factories: {}
+    };
+
+    // ==================== DEFAULT PRIMITIVE FACTORIES ====================
+    app.factories.createEnvironment = (scene) => {
+      const { skyColor, fogNear, fogFar } = app.config;
+      scene.background = new THREE.Color(skyColor);
+      scene.fog = new THREE.Fog(skyColor, fogNear, fogFar);
+      const hemi = new THREE.HemisphereLight(0xdff3ff, 0x5d7a52, 0.85);
+      const sun = new THREE.DirectionalLight(0xfff6e0, 1.15);
+      sun.position.set(120, 180, 90);
+      scene.add(hemi, sun);
+    };
+
+    app.factories.createGlider = () => {
+      const g = new THREE.Group();
+      const bodyMat = new THREE.MeshLambertMaterial({ color: 0xf4f4ef });
+      const wingMat = new THREE.MeshLambertMaterial({ color: 0xff6b35 });
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.42, 3.3), bodyMat);
+      const wingL = new THREE.Mesh(new THREE.BoxGeometry(3.3, 0.12, 1.1), wingMat);
+      wingL.position.set(-1.7, 0.08, -0.1); wingL.rotation.set(0, 0.22, -0.06);
+      const wingR = new THREE.Mesh(new THREE.BoxGeometry(3.3, 0.12, 1.1), wingMat);
+      wingR.position.set(1.7, 0.08, -0.1); wingR.rotation.set(0, -0.22, 0.06);
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.85, 0.85), wingMat);
+      fin.position.set(0, 0.45, 1.3);
+      const tail = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.08, 0.5), bodyMat);
+      tail.position.set(0, 0.12, 1.4);
+      g.add(body, wingL, wingR, fin, tail);
+      return g;
+    };
+
+    app.factories.createIsland = (spec) => {
+      const group = new THREE.Group();
+      group.position.set(spec.x, spec.y, spec.z);
+      const top = new THREE.Mesh(
+        new THREE.CylinderGeometry(spec.radius, spec.radius * 0.96, 2.2, 16),
+        new THREE.MeshLambertMaterial({ color: 0x5ca44b })
+      );
+      top.position.y = -1.1;
+      const rock = new THREE.Mesh(
+        new THREE.ConeGeometry(spec.radius * 0.95, spec.height, 10),
+        new THREE.MeshLambertMaterial({ color: 0x8d7966 })
+      );
+      rock.rotation.x = Math.PI;
+      rock.position.y = -2.2 - spec.height * 0.5;
+      group.add(top, rock);
+      return { group, topY: spec.y, radius: spec.radius };
+    };
+
+    app.factories.createRing = (spec) => {
+      const mesh = new THREE.Mesh(
+        new THREE.TorusGeometry(spec.radius, 0.45, 10, 24),
+        new THREE.MeshLambertMaterial({ color: 0x38e8ff, emissive: 0x0b5060 })
+      );
+      mesh.position.set(spec.x, spec.y, spec.z);
+      mesh.rotation.y = spec.yaw || 0;
+      return mesh;
+    };
+
+    app.factories.createFeather = (spec) => {
+      const mesh = new THREE.Mesh(
+        new THREE.OctahedronGeometry(1.15, 0),
+        new THREE.MeshLambertMaterial({ color: 0xffd54f, emissive: 0x6b4c00 })
+      );
+      mesh.scale.set(0.7, 1.35, 0.7);
+      mesh.position.set(spec.x, spec.y, spec.z);
+      return mesh;
+    };
+
+    app.factories.createBeacon = () => {
+      const group = new THREE.Group();
+      const pad = new THREE.Mesh(
+        new THREE.CylinderGeometry(4.4, 4.8, 0.28, 18),
+        new THREE.MeshLambertMaterial({ color: 0xffab40, emissive: 0x4d2800 })
+      );
+      const beam = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.1, 2.2, 34, 12),
+        new THREE.MeshLambertMaterial({ color: 0xffca64, transparent: true, opacity: 0.32, depthWrite: false })
+      );
+      beam.position.y = 17;
+      group.add(pad, beam);
+      group.userData = { pad, beam };
+      return group;
+    };
+
+    // ==================== INPUT, HUD & SCRATCH VECTORS ====================
+    const keys = { up: false, down: false, left: false, right: false, brake: false };
+    const ui = {
+      spd: document.getElementById('h-spd'), alt: document.getElementById('h-alt'),
+      fth: document.getElementById('h-fth'), bcn: document.getElementById('h-bcn'),
+      banner: document.getElementById('banner'), card: document.getElementById('b-card'),
+      title: document.getElementById('b-title'), sub: document.getElementById('b-sub'), cta: document.getElementById('b-cta')
+    };
+    const _fwd = new THREE.Vector3();
+    const _camGoal = new THREE.Vector3();
+    const _lookGoal = new THREE.Vector3();
+
+    function setBanner(visible, title = '', sub = '', cta = '') {
+      ui.banner.classList.toggle('hidden', !visible);
+      if (visible) { ui.title.textContent = title; ui.sub.textContent = sub; ui.cta.textContent = cta; }
+    }
+
+    function setBeaconVisual(obj, active) {
+      const { pad, beam } = obj?.userData || {};
+      if (pad?.material) { pad.material.color.setHex(active ? 0x4dff9e : 0xffab40); pad.material.emissive.setHex(active ? 0x0e5932 : 0x4d2800); }
+      if (beam?.material) { beam.material.color.setHex(active ? 0x52ffaa : 0xffca64); beam.material.opacity = active ? 0.45 : 0.32; }
+    }
+
+    function setRingVisual(obj, used) {
+      if (obj?.material?.color) {
+        obj.material.color.setHex(used ? 0xb2f5ea : 0x38e8ff);
+        if (obj.material.emissive) obj.material.emissive.setHex(used ? 0x112b30 : 0x0b5060);
+      }
+      obj.scale.setScalar(used ? 1.14 : 1);
+    }
+
+    // ==================== GAME FLOW: RESET, TAKEOFF & CRASH ====================
+    app.reset = (startPlaying = true) => {
+      const st = app.state, sp = WORLD_DATA.spawn;
+      st.mode = startPlaying ? 'PLAYING' : 'MENU';
+      st.score = 0; st.feathers = 0; st.beacons = 0; st.boostLift = 0;
+      st.speed = app.config.baseSpeed; st.landedIsland = null; st.crashReason = '';
+      st.glider.position.set(sp.x, sp.y, sp.z);
+      st.glider.velocity.set(0, 0, -st.speed);
+      st.glider.euler.set(sp.pitch, sp.yaw, 0, 'YXZ');
+      st.glider.mesh.position.copy(st.glider.position);
+      st.glider.mesh.rotation.copy(st.glider.euler);
+      for (let i = 0; i < st.rings.length; i++) {
+        st.rings[i].used = false; st.rings[i].pulse = 0; setRingVisual(st.rings[i].mesh, false);
+      }
+      for (let i = 0; i < st.collectibles.length; i++) {
+        st.collectibles[i].collected = false; st.collectibles[i].mesh.visible = true;
+      }
+      for (let i = 0; i < st.islands.length; i++) {
+        st.islands[i].beaconActivated = false;
+        if (st.islands[i].beaconObj) setBeaconVisual(st.islands[i].beaconObj, false);
+      }
+      app.three.camera.position.set(sp.x, sp.y + 4, sp.z + 12);
+      if (startPlaying) setBanner(false);
+      else setBanner(true, 'Floating Island Glider', 'Ride wind rings, collect golden feathers, and land gently on beacon islands.', 'Press [Space] or Click to Launch');
+      app.emit('onReset', { startPlaying });
+    };
+
+    app.takeoff = () => {
+      const st = app.state, isl = st.landedIsland;
+      if (st.mode === 'MENU') { st.mode = 'PLAYING'; setBanner(false); return; }
+      if (st.mode !== 'LANDED' || !isl) return;
+      const next = st.islands.find(i => i.hasBeacon && !i.beaconActivated) || st.islands[0];
+      const yaw = Math.atan2(-(next.x - isl.x), -(next.z - isl.z));
+      st.glider.position.set(isl.x, isl.topY + 4.5, isl.z);
+      st.glider.euler.set(0.08, yaw, 0, 'YXZ');
+      st.speed = app.config.baseSpeed; st.boostLift = 8; st.landedIsland = null;
+      st.mode = 'PLAYING'; setBanner(false);
+    };
+
+    function triggerCrash(reason) {
+      const st = app.state;
+      if (st.mode === 'CRASHED') return;
+      st.mode = 'CRASHED'; st.crashReason = reason; st.speed = 0; st.glider.velocity.set(0, 0, 0);
+      setBanner(true, 'Crashed!', `${reason}. Score: ${st.score}`, 'Press [R] to Restart');
+      app.emit('onCrash', { reason, position: st.glider.position });
+    }
+
+    // ==================== CORE UPDATE & PHYSICS ====================
+    function update(dt) {
+      const st = app.state, cfg = app.config, g = st.glider;
+      st.elapsed += dt;
+      app.emit('beforeUpdate', { dt, state: st });
+
+      for (let i = 0; i < st.collectibles.length; i++) {
+        const c = st.collectibles[i];
+        if (!c.collected) {
+          c.mesh.rotation.y += 2.2 * dt;
+          c.mesh.position.y = c.pos.y + Math.sin(st.elapsed * 2.5 + c.phase) * 0.6;
+        }
+      }
+      for (let i = 0; i < st.rings.length; i++) {
+        const r = st.rings[i];
+        if (r.pulse > 0) { r.pulse = Math.max(0, r.pulse - dt * 2.5); r.mesh.scale.setScalar(1.14 + r.pulse * 0.22); }
+      }
+
+      if (st.mode === 'MENU') {
+        g.mesh.position.set(g.position.x, g.position.y + Math.sin(st.elapsed * 2) * 0.45, g.position.z);
+        g.mesh.rotation.set(-0.04, 0, Math.sin(st.elapsed * 1.2) * 0.08, 'YXZ');
+      } else if (st.mode === 'PLAYING') {
+        const prevY = g.position.y;
+        const pitchInput = (keys.up ? 1 : 0) - (keys.down ? 1 : 0);
+        const rollInput = (keys.left ? 1 : 0) - (keys.right ? 1 : 0);
+
+        g.euler.x = THREE.MathUtils.clamp(g.euler.x + pitchInput * cfg.pitchRate * dt, -cfg.maxPitch, cfg.maxPitch);
+        if (rollInput !== 0) g.euler.z = THREE.MathUtils.clamp(g.euler.z + rollInput * cfg.rollRate * dt, -cfg.maxRoll, cfg.maxRoll);
+        else g.euler.z *= Math.exp(-3.4 * dt);
+        if (keys.brake) g.euler.x *= Math.exp(-1.5 * dt);
+
+        g.euler.y += Math.sin(g.euler.z) * cfg.turnRate * dt;
+        _fwd.set(0, 0, -1).applyEuler(g.euler);
+
+        // Energy exchange, drag, cruise sustain, and automatic stall recovery
+        st.speed -= _fwd.y * cfg.gravity * dt;
+        st.speed -= st.speed * (keys.brake ? cfg.brakeDrag : cfg.drag) * dt;
+        if (!keys.brake && st.speed < cfg.baseSpeed && g.euler.x <= 0.05) st.speed += (cfg.baseSpeed - st.speed) * 0.45 * dt;
+        st.speed = THREE.MathUtils.clamp(st.speed, cfg.minSpeed, cfg.maxSpeed);
+        if (st.speed < cfg.stallSpeed) g.euler.x -= (cfg.stallSpeed - st.speed) * 0.35 * dt;
+
+        const liftRatio = THREE.MathUtils.clamp((st.speed - cfg.minSpeed) / (cfg.baseSpeed - cfg.minSpeed), 0, 1.4);
+        const sink = Math.max(0, cfg.sinkRate * (1.25 - liftRatio * cfg.liftFactor) + (keys.brake ? 3.2 : 0));
+
+        g.velocity.copy(_fwd).multiplyScalar(st.speed);
+        g.velocity.y -= sink;
+        if (st.boostLift > 0) { g.velocity.y += st.boostLift; st.boostLift = Math.max(0, st.boostLift - 12 * dt); }
+        g.position.addScaledVector(g.velocity, dt);
+        g.mesh.position.copy(g.position);
+        g.mesh.rotation.copy(g.euler);
+
+        // Analytical collisions: Rings, Feathers, Islands, Cloud Floor
+        for (let i = 0; i < st.rings.length; i++) {
+          const r = st.rings[i], hitR = r.radius + 1.5;
+          if (!r.used && g.position.distanceToSquared(r.pos) < hitR * hitR) {
+            r.used = true; r.pulse = 1; setRingVisual(r.mesh, true);
+            st.speed = Math.min(cfg.maxSpeed, st.speed + cfg.ringBoost);
+            st.boostLift = cfg.ringLift; st.score += 50;
+            app.emit('onRingPass', { ring: r });
+          }
+        }
+        for (let i = 0; i < st.collectibles.length; i++) {
+          const c = st.collectibles[i];
+          if (!c.collected && g.position.distanceToSquared(c.pos) < 16) {
+            c.collected = true; c.mesh.visible = false; st.feathers++; st.score += 100;
+            app.emit('onFeatherCollect', { feather: c });
+          }
+        }
+        for (let i = 0; i < st.islands.length; i++) {
+          const isl = st.islands[i];
+          const dx = g.position.x - isl.x, dz = g.position.z - isl.z;
+          const horiz = Math.sqrt(dx * dx + dz * dz);
+          if (horiz <= isl.radius + 0.5 && g.position.y - 0.9 <= isl.topY && prevY - 0.9 >= isl.topY - 2.6) {
+            if (st.speed <= cfg.landingMaxSpeed && Math.abs(g.euler.x) <= cfg.landingMaxPitch && Math.abs(g.euler.z) <= cfg.landingMaxRoll) {
+              g.position.y = isl.topY + 0.9; g.euler.x = 0; g.euler.z = 0; st.speed = 0; g.velocity.set(0, 0, 0);
+              g.mesh.position.copy(g.position); g.mesh.rotation.copy(g.euler);
+              st.mode = 'LANDED'; st.landedIsland = isl;
+              let newly = false;
+              if (isl.hasBeacon && !isl.beaconActivated) {
+                isl.beaconActivated = true; newly = true; st.beacons++; st.score += 250;
+                setBeaconVisual(isl.beaconObj, true);
+              }
+              const totalB = st.islands.filter(x => x.hasBeacon).length;
+              const allDone = st.beacons >= totalB;
+              setBanner(true, allDone ? 'All Beacons Lit!' : (newly ? 'Beacon Activated!' : 'Safe Landing!'),
+                `Beacons: ${st.beacons}/${totalB} · Feathers: ${st.feathers}/${st.collectibles.length} · Score: ${st.score}`,
+                allDone ? 'Press [R] to Fly Again' : 'Press [Space] to Take Off · [R] Restart');
+              app.emit('onBeaconLand', { island: isl, newlyActivated: newly });
+            } else {
+              triggerCrash('Landed too fast or steep (hold Space to flare)');
+            }
+            break;
+          }
+          if (g.position.y < isl.topY - 0.8 && g.position.y > isl.topY - 2.2 - isl.height) {
+            const rAtY = g.position.y >= isl.topY - 2.2 ? isl.radius : isl.radius * 0.95 * ((g.position.y - (isl.topY - 2.2 - isl.height)) / isl.height);
+            if (horiz < rAtY + 1.1) { triggerCrash('Clipped floating island cliff'); break; }
+          }
+        }
+        if (st.mode === 'PLAYING' && g.position.y < cfg.cloudFloor) triggerCrash('Fell below the cloud floor');
+      }
+
+      // Spring-damped chase camera + speed-based FOV
+      const cam = app.three.camera;
+      _camGoal.set(
+        g.position.x + Math.sin(g.euler.y) * 11.5,
+        g.position.y + 3.8 - Math.sin(g.euler.x) * 2.5,
+        g.position.z + Math.cos(g.euler.y) * 11.5
+      );
+      cam.position.lerp(_camGoal, 1 - Math.exp(-6.5 * dt));
+      _lookGoal.set(g.position.x - Math.sin(g.euler.y) * 10, g.position.y + Math.sin(g.euler.x) * 4 + 0.5, g.position.z - Math.cos(g.euler.y) * 10);
+      cam.lookAt(_lookGoal);
+      const targetFov = 60 + THREE.MathUtils.clamp((st.speed - cfg.minSpeed) / (cfg.maxSpeed - cfg.minSpeed), 0, 1) * 18;
+      if (Math.abs(targetFov - cam.fov) > 0.02) { cam.fov += (targetFov - cam.fov) * Math.min(1, 5 * dt); cam.updateProjectionMatrix(); }
+
+      // HUD sync
+      ui.spd.textContent = Math.round(st.speed);
+      ui.alt.textContent = Math.round(g.position.y);
+      ui.fth.textContent = `${st.feathers}/${st.collectibles.length}`;
+      ui.bcn.textContent = `${st.beacons}/${st.islands.filter(i => i.hasBeacon).length}`;
+      app.emit('afterUpdate', { dt, state: st });
+    }
+
+    // ==================== DEFERRED BOOT & MAIN LOOP ====================
+    app.boot = () => {
+      if (app.booted) return;
+      app.booted = true;
+      app.emit('beforeInit', app);
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(64, innerWidth / innerHeight, 0.5, 900);
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+      renderer.setSize(innerWidth, innerHeight);
+      document.body.appendChild(renderer.domElement);
+      const clock = new THREE.Clock();
+      Object.assign(app.three, { scene, camera, renderer, clock });
+
+      app.factories.createEnvironment(scene);
+      app.state.glider.mesh = app.factories.createGlider();
+      scene.add(app.state.glider.mesh);
+
+      for (const spec of WORLD_DATA.islands) {
+        const built = app.factories.createIsland(spec);
+        scene.add(built.group);
+        let beaconObj = null;
+        if (spec.hasBeacon) {
+          beaconObj = app.factories.createBeacon(spec);
+          beaconObj.position.set(spec.x, built.topY + 0.14, spec.z);
+          scene.add(beaconObj);
+        }
+        app.state.islands.push({ ...spec, ...built, beaconActivated: false, beaconObj });
+      }
+      for (const spec of WORLD_DATA.rings) {
+        const mesh = app.factories.createRing(spec);
+        scene.add(mesh);
+        app.state.rings.push({ ...spec, pos: new THREE.Vector3(spec.x, spec.y, spec.z), used: false, pulse: 0, mesh });
+      }
+      WORLD_DATA.feathers.forEach(([x, y, z], idx) => {
+        const mesh = app.factories.createFeather({ x, y, z });
+        scene.add(mesh);
+        app.state.collectibles.push({ pos: new THREE.Vector3(x, y, z), collected: false, phase: idx * 0.9, mesh });
+      });
+
+      const onKey = (down) => (e) => {
+        const c = e.code;
+        if (c === 'Space' || c.startsWith('Arrow')) e.preventDefault();
+        if (c === 'KeyW' || c === 'ArrowUp') keys.up = down;
+        if (c === 'KeyS' || c === 'ArrowDown') keys.down = down;
+        if (c === 'KeyA' || c === 'ArrowLeft') keys.left = down;
+        if (c === 'KeyD' || c === 'ArrowRight') keys.right = down;
+        if (c === 'Space') { keys.brake = down; if (down && (app.state.mode === 'MENU' || app.state.mode === 'LANDED')) app.takeoff(); }
+        if (down && c === 'KeyR') app.reset(true);
+      };
+      addEventListener('keydown', onKey(true));
+      addEventListener('keyup', onKey(false));
+      ui.card.addEventListener('click', () => { app.state.mode === 'CRASHED' ? app.reset(true) : app.takeoff(); });
+      addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+      app.reset(false);
+      app.emit('afterInit', app);
+
+      const loop = () => { requestAnimationFrame(loop); update(Math.min(clock.getDelta(), 0.05)); app.render(); };
+      loop();
+    };
+
+    if (document.readyState === 'complete') setTimeout(() => app.boot(), 0);
+    else window.addEventListener('load', () => app.boot(), { once: true });
+  </script>
+
+  <!-- ==================== APPEND-ONLY PATCHES BELOW ==================== -->
+  <!--
+  <script type="module">
+    const { factories, config } = window.GLIDER_APP;
+    config.skyColor = 0xffb88c; // Sunset tint before boot()
+    const origCreateGlider = factories.createGlider;
+    factories.createGlider = () => { const g = origCreateGlider(); g.scale.setScalar(1.15); return g; };
+    window.GLIDER_APP.on('afterUpdate', ({ state }) => { /* custom trails, audio, or minimap */ });
+  </script>
+  -->
+</body>
+</html>
