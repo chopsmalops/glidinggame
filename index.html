@@ -462,5 +462,1438 @@
     window.GLIDER_APP.on('afterUpdate', ({ state }) => { /* custom trails, audio, or minimap */ });
   </script>
   -->
+<!-- ==================== APPEND-ONLY MECHANICS & PHYSICS OVERHAUL ==================== -->
+  <style>
+    /* Fix base CSS reset typo */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    /* Upgraded HUD telemetry */
+    #hud { min-width: 192px; }
+    .ov-row { display: flex; justify-content: space-between; gap: 12px; }
+    .ov-sep { height: 1px; background: rgba(255,255,255,0.16); margin: 6px 0; }
+    #ov-spd-bar { position: relative; height: 7px; border-radius: 999px; background: rgba(255,255,255,0.16); overflow: hidden; margin: 5px 0 4px; }
+    #ov-spd-zones { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(255,82,82,0.75) 0%, rgba(255,82,82,0.75) 18%, rgba(105,240,174,0.65) 18%, rgba(105,240,174,0.65) 58%, rgba(64,196,255,0.75) 58%, rgba(64,196,255,0.75) 100%); opacity: 0.55; }
+    #ov-spd-fill { position: relative; height: 100%; width: 45%; background: #fff; border-radius: 999px; transition: background 0.12s; }
+    #ov-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; min-height: 18px; }
+    .ov-badge { font-size: 10px; font-weight: 700; letter-spacing: 0.5px; padding: 2px 6px; border-radius: 4px; text-transform: uppercase; background: rgba(255,255,255,0.16); color: #fff; }
+    .ov-badge.thermal { background: rgba(76, 224, 179, 0.35); color: #a7ffeb; }
+    .ov-badge.stall { background: rgba(255, 68, 68, 0.72); color: #fff; }
+    .ov-badge.brake { background: rgba(255, 193, 7, 0.38); color: #ffe082; }
+    .ov-badge.tuck { background: rgba(56, 232, 255, 0.35); color: #b2f5ea; }
+    .ov-badge.ge { background: rgba(165, 214, 167, 0.35); color: #dcedc8; }
+    .ov-badge.roll { background: rgba(255, 171, 64, 0.38); color: #ffd180; }
+
+    /* Top-center Beacon Compass */
+    #ov-compass { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); width: min(360px, 62vw); background: rgba(15, 28, 46, 0.5); border-radius: 10px; padding: 6px 10px 8px; color: #fff; backdrop-filter: blur(4px); pointer-events: none; overflow: hidden; }
+    #ov-compass-track { position: relative; height: 22px; overflow: hidden; border-bottom: 1px solid rgba(255,255,255,0.18); }
+    #ov-compass-center { position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; background: rgba(255, 224, 130, 0.85); transform: translateX(-50%); }
+    .ov-c-mark { position: absolute; top: 2px; transform: translateX(-50%); font-size: 11px; font-weight: 600; opacity: 0.65; white-space: nowrap; }
+    .ov-c-beacon { position: absolute; top: 3px; transform: translateX(-50%); width: 10px; height: 10px; background: #ffab40; border: 1.5px solid #fff; transform-origin: center; rotate: 45deg; box-shadow: 0 0 8px rgba(255,171,64,0.85); }
+    .ov-c-beacon.nearest { background: #ffe082; width: 12px; height: 12px; top: 2px; box-shadow: 0 0 12px #ffe082; z-index: 2; }
+    .ov-c-thermal { position: absolute; bottom: 2px; transform: translateX(-50%); width: 5px; height: 5px; border-radius: 50%; background: #4deeea; opacity: 0.75; }
+    #ov-compass-info { margin-top: 4px; font-size: 11px; text-align: center; color: rgba(255,255,255,0.88); letter-spacing: 0.2px; }
+    #ov-compass-info b { color: #ffe082; }
+
+    /* Toast feedback */
+    #ov-toast { position: fixed; top: 76px; left: 50%; transform: translateX(-50%) translateY(-6px); background: rgba(15, 28, 46, 0.72); color: #ffe082; font-size: 13px; font-weight: 600; padding: 6px 14px; border-radius: 999px; opacity: 0; pointer-events: none; transition: opacity 0.22s, transform 0.22s; backdrop-filter: blur(4px); }
+    #ov-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+
+  <script type="module">
+    const app = window.GLIDER_APP;
+    if (!app) throw new Error('GLIDER_APP not found.');
+    const THREE = app.three.THREE;
+
+    // ==================== OVERHAUL TUNING & WORLD THERMALS ====================
+    const PHYS = {
+      gravity: 18.0,
+      cruiseSpeed: 28.0,
+      minAirspeed: 5.0,
+      maxAirspeed: 64.0,
+      liftScale: 0.052,
+      camberAoa: 0.095,
+      stallAoa: 0.36,
+      flapStallAoa: 0.45,
+      stallSpeed: 13.0,
+      flapStallSpeed: 10.2,
+      cd0Normal: 0.021,
+      cd0Tuck: 0.011,
+      cd0Brake: 0.135,
+      cdInduced: 0.052,
+      pitchAccel: 7.5,
+      maxPitchRate: 1.85,
+      rollAccel: 10.5,
+      maxRollRate: 2.75,
+      maxPitch: 1.28,
+      maxRoll: 1.32,
+      ringRechargeSec: 12.0,
+      ringBoostSpeed: 18.0,
+      ringBoostUp: 9.5,
+      featherMagnetDist: 8.0,
+      featherCollectDist: 3.8,
+      maxSafeSink: 10.5,
+      maxSafeTouchSpeed: 32.0,
+      maxSafePitch: 0.56,
+      maxSafeRoll: 0.62,
+      rollFriction: 4.8,
+      rollBrakeFriction: 15.5,
+      rollStopSpeed: 2.6,
+      substepMax: 1 / 120
+    };
+
+    // Deterministic rising thermal columns placed between islands
+    const THERMALS = [
+      { x: 58,   z: -175, yMin: -5,  yMax: 80, radius: 18, strength: 14.5 },
+      { x: 30,   z: -275, yMin: 12,  yMax: 94, radius: 20, strength: 16.5 },
+      { x: -102, z: -265, yMin: 0,   yMax: 84, radius: 19, strength: 15.0 },
+      { x: -145, z: -135, yMin: -18, yMax: 68, radius: 19, strength: 15.5 },
+      { x: -58,  z: -62,  yMin: -18, yMax: 70, radius: 18, strength: 15.0 },
+      { x: 62,   z: -52,  yMin: -8,  yMax: 74, radius: 18, strength: 14.5 },
+      { x: -25,  z: -185, yMin: -28, yMax: 90, radius: 22, strength: 17.5 }
+    ];
+
+    // ==================== INPUT & STATE ====================
+    const input = { up: false, down: false, left: false, right: false, brake: false, tuck: false };
+    const ov = {
+      wasPlaying: false,
+      invertPitch: false,
+      muted: false,
+      spaceLocked: false,
+      crashCooldown: 0,
+      pitchRate: 0,
+      rollRate: 0,
+      aoa: 0,
+      stall: 0,
+      thermalLift: 0,
+      ridgeLift: 0,
+      groundEffect: 0,
+      gLoad: 1,
+      groundRoll: false,
+      rollIsland: null,
+      scrapeCooldown: 0,
+      shake: 0,
+      fovKick: 0,
+      toastTimer: 0,
+      ringMeta: [],
+      thermalMeshes: [],
+      flaps: { left: null, right: null },
+      prevPos: new THREE.Vector3(),
+      camPos: new THREE.Vector3(),
+      camLook: new THREE.Vector3(),
+      camInit: false
+    };
+
+    // Reusable scratch vectors (zero per-frame GC)
+    const _fwd = new THREE.Vector3();
+    const _up = new THREE.Vector3();
+    const _right = new THREE.Vector3();
+    const _wind = new THREE.Vector3();
+    const _vRel = new THREE.Vector3();
+    const _vDir = new THREE.Vector3();
+    const _liftDir = new THREE.Vector3();
+    const _accel = new THREE.Vector3();
+    const _ringNorm = new THREE.Vector3();
+    const _seg = new THREE.Vector3();
+    const _tmp = new THREE.Vector3();
+    const _tmp2 = new THREE.Vector3();
+    const _camGoal = new THREE.Vector3();
+    const _lookGoal = new THREE.Vector3();
+
+    // ==================== DOM UI HELPERS ====================
+    const dom = {
+      hud: document.getElementById('hud'),
+      hint: document.getElementById('hint'),
+      spd: document.getElementById('h-spd'),
+      alt: document.getElementById('h-alt'),
+      fth: document.getElementById('h-fth'),
+      bcn: document.getElementById('h-bcn'),
+      banner: document.getElementById('banner'),
+      title: document.getElementById('b-title'),
+      sub: document.getElementById('b-sub'),
+      cta: document.getElementById('b-cta'),
+      vsi: null, spdFill: null, badges: null,
+      compassTrack: null, compassInfo: null, toast: null
+    };
+
+    function buildOverhaulUI() {
+      dom.hint.textContent = 'W/S Pitch · A/D Bank · Space Airbrake/Flare · Shift Tuck · I Invert · M Mute · R Restart';
+
+      const extra = document.createElement('div');
+      extra.innerHTML = `
+        <div class="ov-sep"></div>
+        <div class="ov-row"><span>VSI:</span><b id="ov-vsi">0.0 m/s</b></div>
+        <div id="ov-spd-bar"><div id="ov-spd-zones"></div><div id="ov-spd-fill"></div></div>
+        <div id="ov-badges"></div>
+      `;
+      dom.hud.appendChild(extra);
+      dom.vsi = document.getElementById('ov-vsi');
+      dom.spdFill = document.getElementById('ov-spd-fill');
+      dom.badges = document.getElementById('ov-badges');
+
+      const compass = document.createElement('div');
+      compass.id = 'ov-compass';
+      compass.innerHTML = `
+        <div id="ov-compass-track"><div id="ov-compass-center"></div></div>
+        <div id="ov-compass-info">Scanning sky beacons...</div>
+      `;
+      document.body.appendChild(compass);
+      dom.compassTrack = document.getElementById('ov-compass-track');
+      dom.compassInfo = document.getElementById('ov-compass-info');
+
+      const toast = document.createElement('div');
+      toast.id = 'ov-toast';
+      document.body.appendChild(toast);
+      dom.toast = toast;
+    }
+
+    function showToast(msg, duration = 2.0) {
+      if (!dom.toast) return;
+      dom.toast.textContent = msg;
+      dom.toast.classList.add('show');
+      ov.toastTimer = duration;
+    }
+
+    function showBanner(visible, title = '', sub = '', cta = '') {
+      dom.banner.classList.toggle('hidden', !visible);
+      if (visible) {
+        dom.title.textContent = title;
+        dom.sub.textContent = sub;
+        dom.cta.textContent = cta;
+      }
+    }
+
+    function styleBeacon(obj, active) {
+      const { pad, beam } = obj?.userData || {};
+      if (pad?.material) {
+        pad.material.color.setHex(active ? 0x4dff9e : 0xffab40);
+        pad.material.emissive.setHex(active ? 0x0e5932 : 0x4d2800);
+      }
+      if (beam?.material) {
+        beam.material.color.setHex(active ? 0x52ffaa : 0xffca64);
+        beam.material.opacity = active ? 0.48 : 0.32;
+      }
+    }
+
+    function styleRing(mesh, state) {
+      if (!mesh?.material?.color) return;
+      if (state === 'ready') {
+        mesh.material.color.setHex(0x38e8ff);
+        if (mesh.material.emissive) mesh.material.emissive.setHex(0x0b5060);
+      } else if (state === 'recharging') {
+        mesh.material.color.setHex(0x8bb6c4);
+        if (mesh.material.emissive) mesh.material.emissive.setHex(0x102229);
+      } else {
+        mesh.material.color.setHex(0xb2f5ea);
+        if (mesh.material.emissive) mesh.material.emissive.setHex(0x1f6b70);
+      }
+    }
+
+    // ==================== PROCEDURAL WEB AUDIO ENGINE ====================
+    const audio = {
+      ctx: null,
+      windGain: null, windFilter: null,
+      thermalGain: null, thermalOsc: null,
+      rollGain: null, rollFilter: null,
+      stallBeepTimer: 0,
+
+      unlock() {
+        if (this.ctx) {
+          if (this.ctx.state === 'suspended') this.ctx.resume();
+          return;
+        }
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        const ctx = new AC();
+        this.ctx = ctx;
+
+        // Reusable 2s white noise buffer
+        const buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+
+        // Continuous airflow wind
+        const windSrc = ctx.createBufferSource();
+        windSrc.buffer = buf; windSrc.loop = true;
+        this.windFilter = ctx.createBiquadFilter();
+        this.windFilter.type = 'bandpass';
+        this.windFilter.frequency.value = 320;
+        this.windFilter.Q.value = 1.4;
+        this.windGain = ctx.createGain();
+        this.windGain.gain.value = 0.0001;
+        windSrc.connect(this.windFilter).connect(this.windGain).connect(ctx.destination);
+        windSrc.start();
+
+        // Ground rollout grass hiss
+        const rollSrc = ctx.createBufferSource();
+        rollSrc.buffer = buf; rollSrc.loop = true;
+        this.rollFilter = ctx.createBiquadFilter();
+        this.rollFilter.type = 'lowpass';
+        this.rollFilter.frequency.value = 600;
+        this.rollGain = ctx.createGain();
+        this.rollGain.gain.value = 0.0001;
+        rollSrc.connect(this.rollFilter).connect(this.rollGain).connect(ctx.destination);
+        rollSrc.start();
+
+        // Thermal airy harmonic hum
+        this.thermalOsc = ctx.createOscillator();
+        this.thermalOsc.type = 'sine';
+        this.thermalOsc.frequency.value = 220;
+        this.thermalGain = ctx.createGain();
+        this.thermalGain.gain.value = 0.0001;
+        this.thermalOsc.connect(this.thermalGain).connect(ctx.destination);
+        this.thermalOsc.start();
+      },
+
+      tone(freq, dur, type = 'sine', vol = 0.12, slideTo = null) {
+        if (!this.ctx || ov.muted) return;
+        const t = this.ctx.currentTime;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, t);
+        if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(vol, t + Math.min(0.02, dur * 0.25));
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + dur + 0.02);
+      },
+
+      playRing() {
+        this.tone(330, 0.24, 'triangle', 0.14, 660);
+        this.tone(495, 0.32, 'sine', 0.10, 990);
+      },
+      playFeather(count) {
+        const scale = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+        const f = scale[(Math.max(1, count) - 1) % scale.length];
+        this.tone(f, 0.22, 'sine', 0.12, f * 1.25);
+        this.tone(f * 1.5, 0.28, 'triangle', 0.07);
+      },
+      playBeacon(allDone) {
+        const notes = allDone ? [523.25, 659.25, 783.99, 1046.5, 1318.5] : [440, 554.37, 659.25, 880];
+        notes.forEach((f, i) => setTimeout(() => this.tone(f, 0.38, 'triangle', 0.12), i * 85));
+      },
+      playLaunch() { this.tone(190, 0.3, 'triangle', 0.10, 420); },
+      playScrape() { this.tone(130, 0.18, 'sawtooth', 0.11, 70); },
+      playCrash() {
+        this.tone(110, 0.42, 'sawtooth', 0.18, 38);
+        this.tone(72, 0.5, 'square', 0.10, 28);
+      },
+
+      update(dt, mode, speed, thermalAmt, stallAmt, rolling) {
+        if (!this.ctx) return;
+        const t = this.ctx.currentTime;
+        const active = !ov.muted && mode === 'PLAYING';
+        const spdNorm = THREE.MathUtils.clamp((speed - 6) / 54, 0, 1);
+
+        const targetWind = active ? (0.015 + spdNorm * spdNorm * 0.11 + (input.brake && !ov.spaceLocked ? 0.035 : 0)) : (ov.muted ? 0.0001 : 0.008);
+        const targetFreq = active ? (220 + spdNorm * 1150 + (input.brake && !ov.spaceLocked ? 220 : 0)) : 240;
+        this.windGain.gain.setTargetAtTime(targetWind, t, 0.08);
+        this.windFilter.frequency.setTargetAtTime(targetFreq, t, 0.08);
+
+        const targetRoll = (active && rolling) ? Math.min(0.09, speed * 0.004) : 0.0001;
+        this.rollGain.gain.setTargetAtTime(targetRoll, t, 0.05);
+
+        const targetTh = (active && thermalAmt > 0.5) ? Math.min(0.055, thermalAmt * 0.0035) : 0.0001;
+        this.thermalGain.gain.setTargetAtTime(targetTh, t, 0.12);
+        this.thermalOsc.frequency.setTargetAtTime(220 + thermalAmt * 14, t, 0.12);
+
+        if (active && stallAmt > 0.35 && !rolling) {
+          this.stallBeepTimer -= dt;
+          if (this.stallBeepTimer <= 0) {
+            this.tone(840, 0.07, 'square', 0.05);
+            this.stallBeepTimer = THREE.MathUtils.lerp(0.32, 0.13, stallAmt);
+          }
+        } else {
+          this.stallBeepTimer = 0;
+        }
+      }
+    };
+
+    // ==================== VISUAL EFFECTS: FLAPS, THERMALS, TRAILS, MOTES, PARTICLES ====================
+    // Wrap glider factory to add animated airbrake flaps & landing skid
+    const origCreateGlider = app.factories.createGlider;
+    app.factories.createGlider = () => {
+      const g = origCreateGlider();
+      const flapMat = new THREE.MeshLambertMaterial({ color: 0xffe082 });
+      const flapL = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.06, 0.42), flapMat);
+      flapL.position.set(-1.35, 0.16, 0.35);
+      const flapR = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.06, 0.42), flapMat);
+      flapR.position.set(1.35, 0.16, 0.35);
+      const skid = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.14, 1.9), new THREE.MeshLambertMaterial({ color: 0x37474f }));
+      skid.position.set(0, -0.26, -0.1);
+      g.add(flapL, flapR, skid);
+      ov.flaps.left = flapL;
+      ov.flaps.right = flapR;
+      return g;
+    };
+
+    // Wingtip ribbon trails (zero-allocation ring buffer)
+    class RibbonTrail {
+      constructor(scene, maxPts = 42) {
+        this.maxPts = maxPts;
+        this.pts = [];
+        const positions = new Float32Array(maxPts * 2 * 3);
+        const colors = new Float32Array(maxPts * 2 * 3);
+        const indices = [];
+        for (let i = 0; i < maxPts - 1; i++) {
+          const a = i * 2, b = a + 1, c = a + 2, d = a + 3;
+          indices.push(a, b, c, b, d, c);
+        }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geo.setIndex(indices);
+        const mat = new THREE.MeshBasicMaterial({
+          vertexColors: true, transparent: true, opacity: 0.48,
+          side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending
+        });
+        this.mesh = new THREE.Mesh(geo, mat);
+        this.mesh.frustumCulled = false;
+        scene.add(this.mesh);
+      }
+      clear() {
+        this.pts.length = 0;
+        this.mesh.geometry.setDrawRange(0, 0);
+      }
+      push(pos, halfWidth, alpha) {
+        this.pts.unshift({ x: pos.x, y: pos.y, z: pos.z, w: halfWidth, a: alpha });
+        if (this.pts.length > this.maxPts) this.pts.pop();
+        const posArr = this.mesh.geometry.attributes.position.array;
+        const colArr = this.mesh.geometry.attributes.color.array;
+        const n = this.pts.length;
+        for (let i = 0; i < n; i++) {
+          const p = this.pts[i];
+          const fade = (1 - i / Math.max(1, n - 1)) * p.a;
+          const hw = p.w * (1 - i / this.maxPts * 0.85);
+          const idx = i * 6;
+          posArr[idx]     = p.x; posArr[idx + 1] = p.y + hw; posArr[idx + 2] = p.z;
+          posArr[idx + 3] = p.x; posArr[idx + 4] = p.y - hw; posArr[idx + 5] = p.z;
+          colArr[idx] = colArr[idx + 3] = 0.85 * fade;
+          colArr[idx + 1] = colArr[idx + 4] = 0.96 * fade;
+          colArr[idx + 2] = colArr[idx + 5] = 1.0 * fade;
+        }
+        this.mesh.geometry.attributes.position.needsUpdate = true;
+        this.mesh.geometry.attributes.color.needsUpdate = true;
+        this.mesh.geometry.setDrawRange(0, Math.max(0, (n - 1) * 6));
+      }
+    }
+
+    // Pooled burst particles (feathers, rings, landing dust, scrapes)
+    class BurstParticles {
+      constructor(scene, count = 90) {
+        this.count = count;
+        this.items = Array.from({ length: count }, () => ({
+          life: 0, maxLife: 1, x: 0, y: -9999, z: 0, vx: 0, vy: 0, vz: 0, r: 1, g: 1, b: 1
+        }));
+        this.cursor = 0;
+        const pos = new Float32Array(count * 3);
+        const col = new Float32Array(count * 3);
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        const mat = new THREE.PointsMaterial({ size: 0.95, vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false });
+        this.points = new THREE.Points(geo, mat);
+        this.points.frustumCulled = false;
+        scene.add(this.points);
+      }
+      spawn(pos, velBase, spread, count, hexColor, life = 0.7) {
+        const c = new THREE.Color(hexColor);
+        for (let i = 0; i < count; i++) {
+          const p = this.items[this.cursor];
+          this.cursor = (this.cursor + 1) % this.count;
+          p.life = life * (0.65 + Math.random() * 0.55);
+          p.maxLife = p.life;
+          p.x = pos.x + (Math.random() - 0.5) * 0.9;
+          p.y = pos.y + (Math.random() - 0.5) * 0.9;
+          p.z = pos.z + (Math.random() - 0.5) * 0.9;
+          p.vx = velBase.x + (Math.random() - 0.5) * spread;
+          p.vy = velBase.y + (Math.random() - 0.2) * spread;
+          p.vz = velBase.z + (Math.random() - 0.5) * spread;
+          p.r = c.r; p.g = c.g; p.b = c.b;
+        }
+      }
+      update(dt) {
+        const pos = this.points.geometry.attributes.position.array;
+        const col = this.points.geometry.attributes.color.array;
+        for (let i = 0; i < this.count; i++) {
+          const p = this.items[i];
+          const j = i * 3;
+          if (p.life > 0) {
+            p.life -= dt;
+            p.vy -= 5 * dt;
+            p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+            const a = Math.max(0, p.life / p.maxLife);
+            pos[j] = p.x; pos[j + 1] = p.y; pos[j + 2] = p.z;
+            col[j] = p.r * a; col[j + 1] = p.g * a; col[j + 2] = p.b * a;
+          } else {
+            pos[j + 1] = -9999;
+          }
+        }
+        this.points.geometry.attributes.position.needsUpdate = true;
+        this.points.geometry.attributes.color.needsUpdate = true;
+      }
+    }
+
+    let trailL = null, trailR = null, particles = null, windMotes = null;
+    const MOTE_BOX = 84;
+
+    function buildWorldAdditions(scene) {
+      // Thermal columns with rotating rising spiral rings
+      const colMat = new THREE.MeshBasicMaterial({
+        color: 0xb2f5ea, transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false
+      });
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xe0ffff, transparent: true, opacity: 0.28, depthWrite: false
+      });
+
+      for (const th of THERMALS) {
+        const h = th.yMax - th.yMin;
+        const grp = new THREE.Group();
+        grp.position.set(th.x, th.yMin, th.z);
+
+        const cyl = new THREE.Mesh(new THREE.CylinderGeometry(th.radius * 0.72, th.radius * 0.92, h, 14, 1, true), colMat);
+        cyl.position.y = h * 0.5;
+        grp.add(cyl);
+
+        const bands = [];
+        const bandCount = 5;
+        for (let i = 0; i < bandCount; i++) {
+          const band = new THREE.Mesh(new THREE.TorusGeometry(th.radius * 0.58, 0.18, 6, 20), ringMat);
+          band.rotation.x = Math.PI * 0.5;
+          band.userData.phase = i / bandCount;
+          grp.add(band);
+          bands.push(band);
+        }
+        scene.add(grp);
+        ov.thermalMeshes.push({ th, h, grp, bands });
+      }
+
+      // Ambient atmospheric wind motes wrapping around glider
+      const mCount = 150;
+      const mPos = new Float32Array(mCount * 3);
+      for (let i = 0; i < mCount; i++) {
+        mPos[i * 3]     = (Math.random() - 0.5) * MOTE_BOX;
+        mPos[i * 3 + 1] = (Math.random() - 0.5) * MOTE_BOX;
+        mPos[i * 3 + 2] = (Math.random() - 0.5) * MOTE_BOX;
+      }
+      const mGeo = new THREE.BufferGeometry();
+      mGeo.setAttribute('position', new THREE.BufferAttribute(mPos, 3));
+      windMotes = new THREE.Points(mGeo, new THREE.PointsMaterial({
+        color: 0xffffff, size: 0.38, transparent: true, opacity: 0.55, depthWrite: false
+      }));
+      windMotes.frustumCulled = false;
+      scene.add(windMotes);
+
+      trailL = new RibbonTrail(scene, 38);
+      trailR = new RibbonTrail(scene, 38);
+      particles = new BurstParticles(scene, 100);
+    }
+
+    // ==================== WIND FIELD & CRASH/LANDING HANDLERS ====================
+    function sampleWind(pos, out) {
+      out.set(0, 0, 0);
+      let thermalLift = 0;
+      let ridgeLift = 0;
+
+      for (let i = 0; i < THERMALS.length; i++) {
+        const th = THERMALS[i];
+        if (pos.y < th.yMin || pos.y > th.yMax) continue;
+        const dx = pos.x - th.x, dz = pos.z - th.z;
+        const d2 = dx * dx + dz * dz;
+        const r2 = th.radius * th.radius;
+        if (d2 < r2) {
+          const radial = 1 - d2 / r2;
+          const topFade = THREE.MathUtils.clamp((th.yMax - pos.y) / 14, 0, 1);
+          const botFade = THREE.MathUtils.clamp((pos.y - th.yMin) / 10, 0, 1);
+          const lift = th.strength * radial * topFade * botFade;
+          thermalLift += lift;
+          // Subtle inward centering swirl
+          out.x += (-dz * 0.08 - dx * 0.05) * radial;
+          out.z += ( dx * 0.08 - dz * 0.05) * radial;
+        }
+      }
+
+      const islands = app.state.islands;
+      for (let i = 0; i < islands.length; i++) {
+        const isl = islands[i];
+        if (pos.y < isl.topY - 8 || pos.y > isl.topY + 14) continue;
+        const dx = pos.x - isl.x, dz = pos.z - isl.z;
+        const d = Math.sqrt(dx * dx + dz * dz);
+        if (d > isl.radius * 0.72 && d < isl.radius + 11) {
+          const rimFactor = 1 - Math.abs(d - (isl.radius + 2)) / 10;
+          const hFactor = 1 - Math.abs(pos.y - (isl.topY + 3)) / 12;
+          if (rimFactor > 0 && hFactor > 0) ridgeLift += 3.6 * rimFactor * hFactor;
+        }
+      }
+
+      out.y = thermalLift + ridgeLift;
+      ov.thermalLift = thermalLift;
+      ov.ridgeLift = ridgeLift;
+      return out;
+    }
+
+    function computeGroundEffect(pos) {
+      let best = 0;
+      const islands = app.state.islands;
+      for (let i = 0; i < islands.length; i++) {
+        const isl = islands[i];
+        const dx = pos.x - isl.x, dz = pos.z - isl.z;
+        if (dx * dx + dz * dz <= (isl.radius + 3) * (isl.radius + 3)) {
+          const h = pos.y - isl.topY;
+          if (h > 0 && h < 7.5) {
+            const f = 1 - h / 7.5;
+            if (f * f > best) best = f * f;
+          }
+        }
+      }
+      return best;
+    }
+
+    function crashOverhaul(reason) {
+      const st = app.state;
+      if (st.mode === 'CRASHED') return;
+      st.mode = 'CRASHED';
+      st.crashReason = reason;
+      st.speed = 0;
+      st.glider.velocity.set(0, 0, 0);
+      ov.groundRoll = false;
+      ov.rollIsland = null;
+      ov.shake = 1.0;
+      ov.crashCooldown = 0.55;
+      audio.playCrash();
+      if (particles) particles.spawn(st.glider.position, new THREE.Vector3(0, 4, 0), 16, 26, 0xff8a65, 0.9);
+      showBanner(true, 'Crashed!', `${reason}. Score: ${st.score}`, 'Press [R] or Click to Restart');
+      app.emit('onCrash', { reason, position: st.glider.position });
+    }
+
+    function activateBeaconIfNeeded(isl) {
+      const st = app.state;
+      if (!isl.hasBeacon || isl.beaconActivated) return false;
+      isl.beaconActivated = true;
+      st.beacons++;
+      st.score += 250;
+      styleBeacon(isl.beaconObj, true);
+      const totalB = st.islands.filter(x => x.hasBeacon).length;
+      const allDone = st.beacons >= totalB;
+      audio.playBeacon(allDone);
+      if (particles) particles.spawn(new THREE.Vector3(isl.x, isl.topY + 1.5, isl.z), new THREE.Vector3(0, 9, 0), 14, 30, 0x52ffaa, 1.1);
+      showToast(allDone ? 'All Sky Beacons Lit! +250' : 'Beacon Activated! +250', 2.8);
+      app.emit('onBeaconLand', { island: isl, newlyActivated: true });
+      return true;
+    }
+
+    function finishParking(isl) {
+      const st = app.state, g = st.glider;
+      st.mode = 'LANDED';
+      st.landedIsland = isl;
+      st.speed = 0;
+      g.velocity.set(0, 0, 0);
+      g.euler.x = 0;
+      g.euler.z = 0;
+      g.position.y = isl.topY + 0.55;
+      g.mesh.position.copy(g.position);
+      g.mesh.rotation.copy(g.euler);
+      ov.groundRoll = false;
+      ov.rollIsland = null;
+      ov.pitchRate = 0;
+      ov.rollRate = 0;
+
+      const newly = activateBeaconIfNeeded(isl);
+      if (!newly) app.emit('onBeaconLand', { island: isl, newlyActivated: false });
+
+      const totalB = st.islands.filter(x => x.hasBeacon).length;
+      const allDone = st.beacons >= totalB;
+      showBanner(
+        true,
+        allDone ? 'All Beacons Lit!' : (newly ? 'Beacon Activated!' : 'Smooth Landing!'),
+        `Beacons: ${st.beacons}/${totalB} · Feathers: ${st.feathers}/${st.collectibles.length} · Score: ${st.score}`,
+        allDone ? 'Press [Space], [R], or Click to Fly Again' : 'Press [Space] or Click to Launch · [R] Restart'
+      );
+    }
+
+    // ==================== CORE OVERHAULED PHYSICS SUBSTEP ====================
+    function stepAerodynamics(dt) {
+      const st = app.state, g = st.glider;
+      const braking = input.brake && !ov.spaceLocked;
+      const tucking = input.tuck && !braking;
+      const pitchSign = ov.invertPitch ? -1 : 1;
+      const pitchIn = ((input.up ? 1 : 0) - (input.down ? 1 : 0)) * pitchSign;
+      const rollIn = (input.left ? 1 : 0) - (input.right ? 1 : 0);
+
+      ov.prevPos.copy(g.position);
+      if (ov.scrapeCooldown > 0) ov.scrapeCooldown = Math.max(0, ov.scrapeCooldown - dt);
+
+      // ---------- GROUND ROLLOUT SUB-STATE (touch-and-go capable!) ----------
+      if (ov.groundRoll && ov.rollIsland) {
+        const isl = ov.rollIsland;
+        ov.stall = 0; ov.thermalLift = 0; ov.ridgeLift = 0; ov.groundEffect = 1; ov.gLoad = 1;
+
+        // Ground steering
+        g.euler.y += rollIn * 1.45 * dt;
+        g.euler.z *= Math.exp(-9 * dt);
+        const targetPitch = pitchIn > 0 && st.speed > 13 ? 0.24 : 0;
+        g.euler.x += (targetPitch - g.euler.x) * Math.min(1, 8 * dt);
+
+        // Deceleration from grass friction + airbrakes
+        const decel = braking ? PHYS.rollBrakeFriction : PHYS.rollFriction;
+        st.speed = Math.max(0, st.speed - decel * dt);
+
+        _fwd.set(-Math.sin(g.euler.y), 0, -Math.cos(g.euler.y));
+        g.velocity.copy(_fwd).multiplyScalar(st.speed);
+        g.position.addScaledVector(g.velocity, dt);
+        g.position.y = isl.topY + 0.55;
+
+        if (particles && st.speed > 5 && Math.random() < dt * 28) {
+          particles.spawn(new THREE.Vector3(g.position.x, isl.topY + 0.15, g.position.z), new THREE.Vector3(0, 1.5, 0), 3.2, 1, 0xc8e6c9, 0.45);
+        }
+
+        const dx = g.position.x - isl.x, dz = g.position.z - isl.z;
+        const horiz = Math.sqrt(dx * dx + dz * dz);
+
+        // Touch-and-go takeoff: pull up with speed OR roll off plateau edge
+        if (horiz > isl.radius + 0.4 || (pitchIn > 0 && st.speed > 15.5)) {
+          ov.groundRoll = false;
+          ov.rollIsland = null;
+          if (pitchIn > 0 && st.speed > 15.5) {
+            g.euler.x = 0.2;
+            g.velocity.y = 5.5;
+            showToast('Touch & Go!', 1.4);
+            audio.playLaunch();
+          }
+          return;
+        }
+
+        if (st.speed <= PHYS.rollStopSpeed) {
+          finishParking(isl);
+        }
+        return;
+      }
+
+      // ---------- AIRBORNE 3D AERODYNAMICS ----------
+      sampleWind(g.position, _wind);
+      _vRel.copy(g.velocity).sub(_wind);
+      const airspeed = _vRel.length();
+      const ctrlAuth = THREE.MathUtils.clamp(airspeed / 19, 0.35, 1.25);
+
+      // Smooth damped pitch & roll rates
+      const targetPitchRate = pitchIn * PHYS.maxPitchRate * ctrlAuth;
+      ov.pitchRate += (targetPitchRate - ov.pitchRate) * (1 - Math.exp(-PHYS.pitchAccel * dt));
+      g.euler.x = THREE.MathUtils.clamp(g.euler.x + ov.pitchRate * dt, -PHYS.maxPitch, PHYS.maxPitch);
+
+      if (rollIn !== 0) {
+        const targetRollRate = rollIn * PHYS.maxRollRate * ctrlAuth;
+        ov.rollRate += (targetRollRate - ov.rollRate) * (1 - Math.exp(-PHYS.rollAccel * dt));
+      } else {
+        // Gentle self-leveling stability when stick is centered
+        ov.rollRate += (-g.euler.z * 2.4 - ov.rollRate * 5.2) * dt;
+      }
+      g.euler.z = THREE.MathUtils.clamp(g.euler.z + ov.rollRate * dt, -PHYS.maxRoll, PHYS.maxRoll);
+
+      // Compute body basis vectors
+      _fwd.set(0, 0, -1).applyEuler(g.euler);
+      _up.set(0, 1, 0).applyEuler(g.euler);
+      _right.set(1, 0, 0).applyEuler(g.euler);
+
+      // Angle of attack & sideslip
+      const vFwd = _vRel.dot(_fwd);
+      const vUp = _vRel.dot(_up);
+      const vRight = _vRel.dot(_right);
+      const aoa = Math.atan2(-vUp, Math.max(2.5, vFwd));
+      ov.aoa = aoa;
+
+      const stallAoa = braking ? PHYS.flapStallAoa : PHYS.stallAoa;
+      const stallSpd = braking ? PHYS.flapStallSpeed : PHYS.stallSpeed;
+      const effAoa = aoa + PHYS.camberAoa + (braking ? 0.065 : 0) - (tucking ? 0.045 : 0);
+
+      // Lift curve with progressive post-stall dropoff
+      const aoaStallAmt = THREE.MathUtils.clamp((Math.abs(effAoa) - stallAoa) / 0.25, 0, 1);
+      const spdStallAmt = THREE.MathUtils.clamp((stallSpd - airspeed) / 5.5, 0, 1);
+      ov.stall = Math.max(aoaStallAmt, spdStallAmt);
+
+      let CL;
+      if (Math.abs(effAoa) <= stallAoa) {
+        CL = 2.95 * effAoa;
+      } else {
+        const sign = Math.sign(effAoa);
+        const peak = 2.95 * stallAoa;
+        const drop = 1 - 0.58 * aoaStallAmt;
+        CL = sign * peak * drop;
+      }
+
+      // Ground effect cushion near island plateaus
+      const ge = computeGroundEffect(g.position);
+      ov.groundEffect = ge;
+      CL *= (1 + 0.36 * ge);
+
+      // Lift direction: perpendicular to relative airflow in the wing's up-plane
+      if (airspeed > 0.5) {
+        _vDir.copy(_vRel).divideScalar(airspeed);
+        _liftDir.copy(_up).addScaledVector(_vDir, -_up.dot(_vDir));
+        if (_liftDir.lengthSq() > 1e-4) _liftDir.normalize();
+        else _liftDir.copy(_up);
+      } else {
+        _vDir.copy(_fwd);
+        _liftDir.copy(_up);
+      }
+
+      const v2 = airspeed * airspeed;
+      const liftMag = THREE.MathUtils.clamp(PHYS.liftScale * CL * v2, -26, 56);
+      ov.gLoad = Math.abs(liftMag) / PHYS.gravity;
+
+      // Drag polar (parasitic + induced + soft transonic speed cap above 48 m/s)
+      const cd0 = braking ? PHYS.cd0Brake : (tucking ? PHYS.cd0Tuck : PHYS.cd0Normal);
+      const cdi = PHYS.cdInduced * CL * CL * (1 - 0.32 * ge);
+      const highSpdDrag = airspeed > 46 ? (airspeed - 46) * 0.012 : 0;
+      const dragMag = PHYS.liftScale * (cd0 + cdi + highSpdDrag) * v2;
+
+      // Sum 3D accelerations: gravity + lift + drag + keel side-force + ring boost
+      _accel.set(0, -PHYS.gravity, 0);
+      _accel.addScaledVector(_liftDir, liftMag);
+      _accel.addScaledVector(_vDir, -dragMag);
+      _accel.addScaledVector(_right, -vRight * (2.6 + 0.055 * airspeed));
+
+      if (st.boostLift > 0) {
+        _accel.y += st.boostLift * 2.1;
+        st.boostLift = Math.max(0, st.boostLift - 11 * dt);
+      }
+
+      // Integrate velocity & enforce sane bounds
+      g.velocity.addScaledVector(_accel, dt);
+      const newSpd = g.velocity.length();
+      if (newSpd > PHYS.maxAirspeed) g.velocity.multiplyScalar(PHYS.maxAirspeed / newSpd);
+      else if (newSpd < PHYS.minAirspeed) {
+        // Prevent zero-velocity freeze; drop gently downward
+        g.velocity.addScaledVector(_fwd, (PHYS.minAirspeed - newSpd) * 0.5);
+      }
+      st.speed = g.velocity.length();
+
+      // Coordinated banking yaw + weathercock alignment + automatic stall nose-drop
+      const horizSpd = Math.hypot(g.velocity.x, g.velocity.z);
+      const bankTurnRate = Math.sin(g.euler.z) * (liftMag / Math.max(15, st.speed)) * 0.92;
+      g.euler.y += bankTurnRate * dt;
+
+      // Gentle weathercock yaw toward horizontal velocity vector so turns carve cleanly
+      if (horizSpd > 6) {
+        const velYaw = Math.atan2(-g.velocity.x, -g.velocity.z);
+        let dYaw = velYaw - g.euler.y;
+        while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+        while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+        g.euler.y += dYaw * Math.min(1, 3.2 * dt);
+      }
+
+      // Automatic stall recovery: gentle nose drop when stalled
+      if (ov.stall > 0.15) {
+        g.euler.x = THREE.MathUtils.clamp(g.euler.x - ov.stall * 0.95 * dt, -PHYS.maxPitch, PHYS.maxPitch);
+      }
+
+      // Airbrake mild flare assist when flying level
+      if (braking && pitchIn === 0) {
+        g.euler.x += (0.04 - g.euler.x) * Math.min(1, 1.4 * dt);
+      }
+
+      // Integrate position
+      g.position.addScaledVector(g.velocity, dt);
+
+      // ---------- SWEPT COLLISIONS ----------
+      checkRingsSwept();
+      checkFeathers(dt);
+      checkIslandsSwept();
+
+      if (st.mode === 'PLAYING' && g.position.y < app.config.cloudFloor) {
+        crashOverhaul('Fell below the cloud floor');
+      }
+    }
+
+    // Swept plane-intersection for wind rings (no tunneling, no accidental side triggers)
+    function checkRingsSwept() {
+      const st = app.state, g = st.glider;
+      _seg.copy(g.position).sub(ov.prevPos);
+
+      for (let i = 0; i < st.rings.length; i++) {
+        const r = st.rings[i];
+        const meta = ov.ringMeta[i];
+        if (!meta || meta.cooldown > 0) continue;
+
+        const yaw = r.yaw || 0;
+        _ringNorm.set(Math.sin(yaw), 0, Math.cos(yaw));
+
+        _tmp.copy(ov.prevPos).sub(r.pos);
+        _tmp2.copy(g.position).sub(r.pos);
+        const d0 = _tmp.dot(_ringNorm);
+        const d1 = _tmp2.dot(_ringNorm);
+
+        // Did segment cross ring plane (or sit right inside plane aperture)?
+        let hit = false;
+        let hitDistSq = Infinity;
+        if ((d0 <= 0 && d1 >= 0) || (d0 >= 0 && d1 <= 0)) {
+          const denom = d0 - d1;
+          const t = Math.abs(denom) > 1e-5 ? THREE.MathUtils.clamp(d0 / denom, 0, 1) : 0.5;
+          _tmp.copy(ov.prevPos).addScaledVector(_seg, t).sub(r.pos);
+          hitDistSq = _tmp.lengthSq();
+          hit = hitDistSq <= (r.radius + 1.35) * (r.radius + 1.35);
+        } else if (Math.abs(d1) < 1.35) {
+          hitDistSq = _tmp2.lengthSq() - d1 * d1;
+          hit = hitDistSq <= (r.radius + 1.15) * (r.radius + 1.15);
+        }
+
+        if (hit) {
+          r.used = true;
+          r.pulse = 1.0;
+          meta.cooldown = PHYS.ringRechargeSec;
+          styleRing(r.mesh, 'boosted');
+
+          // Boost cleanly along glider's heading + vertical surge
+          _fwd.set(0, 0, -1).applyEuler(g.euler);
+          const targetSpd = Math.min(PHYS.maxAirspeed, Math.max(st.speed + PHYS.ringBoostSpeed, 42));
+          g.velocity.addScaledVector(_fwd, targetSpd - st.speed);
+          g.velocity.y = Math.max(g.velocity.y + 4.5, PHYS.ringBoostUp);
+          st.speed = g.velocity.length();
+          st.boostLift = PHYS.ringBoostUp;
+          ov.fovKick = 7.5;
+          ov.shake = Math.max(ov.shake, 0.25);
+
+          if (!meta.scored) {
+            meta.scored = true;
+            st.score += 50;
+            showToast('Wind Ring Boost! +50', 1.3);
+          } else {
+            showToast('Slipstream Boost!', 1.1);
+          }
+
+          audio.playRing();
+          if (particles) particles.spawn(r.pos, g.velocity.clone().multiplyScalar(0.35), 14, 18, 0x38e8ff, 0.65);
+          app.emit('onRingPass', { ring: r });
+        }
+      }
+    }
+
+    // Smooth magnetic feather collection
+    function checkFeathers(dt) {
+      const st = app.state, g = st.glider;
+      const magSq = PHYS.featherMagnetDist * PHYS.featherMagnetDist;
+      const colSq = PHYS.featherCollectDist * PHYS.featherCollectDist;
+
+      for (let i = 0; i < st.collectibles.length; i++) {
+        const c = st.collectibles[i];
+        if (c.collected) continue;
+        const dSq = g.position.distanceToSquared(c.pos);
+        if (dSq < magSq) {
+          // Visual pull toward glider
+          c.mesh.position.lerp(g.position, Math.min(1, 10 * dt));
+        }
+        if (dSq < colSq || g.position.distanceToSquared(c.mesh.position) < colSq) {
+          c.collected = true;
+          c.mesh.visible = false;
+          st.feathers++;
+          st.score += 100;
+          audio.playFeather(st.feathers);
+          if (particles) particles.spawn(g.position, g.velocity.clone().multiplyScalar(0.25), 10, 14, 0xffd54f, 0.65);
+          showToast(`Golden Feather ${st.feathers}/${st.collectibles.length} · +100`, 1.4);
+          app.emit('onFeatherCollect', { feather: c });
+        }
+      }
+    }
+
+    // Swept island plateau touchdown + forgiving glancing cliff collision
+    function checkIslandsSwept() {
+      const st = app.state, g = st.glider;
+      const skidOffset = 0.55;
+
+      for (let i = 0; i < st.islands.length; i++) {
+        const isl = st.islands[i];
+        const dx = g.position.x - isl.x;
+        const dz = g.position.z - isl.z;
+        const horiz = Math.sqrt(dx * dx + dz * dz);
+
+        // 1. Swept plateau top crossing check
+        const prevFoot = ov.prevPos.y - skidOffset;
+        const currFoot = g.position.y - skidOffset;
+        if (horiz <= isl.radius + 0.6 && prevFoot >= isl.topY - 1.4 && currFoot <= isl.topY + 0.15 && g.velocity.y <= 1.5) {
+          const sinkSpeed = -g.velocity.y;
+          const safeSink = sinkSpeed <= PHYS.maxSafeSink;
+          const safeSpd = st.speed <= PHYS.maxSafeTouchSpeed;
+          const safeAtt = Math.abs(g.euler.x) <= PHYS.maxSafePitch && Math.abs(g.euler.z) <= PHYS.maxSafeRoll;
+
+          if (safeSink && safeSpd && safeAtt) {
+            // Smooth touchdown into grass rollout!
+            g.position.y = isl.topY + skidOffset;
+            g.velocity.y = 0;
+            g.euler.x = Math.max(0, g.euler.x * 0.3);
+            g.euler.z *= 0.2;
+            ov.groundRoll = true;
+            ov.rollIsland = isl;
+            ov.shake = Math.min(0.35, sinkSpeed * 0.035);
+            audio.tone(180, 0.12, 'sine', 0.08, 110);
+            if (particles) particles.spawn(new THREE.Vector3(g.position.x, isl.topY + 0.2, g.position.z), new THREE.Vector3(0, 2.5, 0), 8, 12, 0xc8e6c9, 0.6);
+
+            activateBeaconIfNeeded(isl);
+            if (st.speed <= PHYS.rollStopSpeed) finishParking(isl);
+          } else {
+            const why = !safeSink
+              ? `Hard touchdown (${Math.round(sinkSpeed)} m/s sink — flare with Space)`
+              : (!safeSpd ? `Touchdown too fast (${Math.round(st.speed)} m/s — hold Space)` : 'Wings not level on touchdown');
+            crashOverhaul(why);
+          }
+          return;
+        }
+
+        // 2. Side / underside cliff collision with glancing scrape forgiveness
+        if (g.position.y < isl.topY - 0.45 && g.position.y > isl.topY - 2.2 - isl.height) {
+          const rAtY = g.position.y >= isl.topY - 2.2
+            ? isl.radius
+            : isl.radius * 0.95 * ((g.position.y - (isl.topY - 2.2 - isl.height)) / isl.height);
+
+          if (horiz < rAtY + 1.05) {
+            const nx = horiz > 0.01 ? dx / horiz : 1;
+            const nz = horiz > 0.01 ? dz / horiz : 0;
+            const inwardSpeed = -(g.velocity.x * nx + g.velocity.z * nz);
+
+            // Shallow wingtip graze -> deflect & shed speed instead of cheap death
+            if (inwardSpeed < 13 && ov.scrapeCooldown <= 0) {
+              g.position.x = isl.x + nx * (rAtY + 1.35);
+              g.position.z = isl.z + nz * (rAtY + 1.35);
+              g.velocity.x += nx * (inwardSpeed + 6.5);
+              g.velocity.z += nz * (inwardSpeed + 6.5);
+              g.velocity.multiplyScalar(0.84);
+              st.speed = g.velocity.length();
+              ov.scrapeCooldown = 0.45;
+              ov.shake = 0.55;
+              audio.playScrape();
+              showToast('Cliff Graze!', 1.0);
+              if (particles) particles.spawn(g.position, new THREE.Vector3(nx * 5, 3, nz * 5), 10, 12, 0xbcaaa4, 0.55);
+            } else {
+              crashOverhaul('High-speed floating island cliff impact');
+            }
+            return;
+          }
+        }
+      }
+    }
+
+    // ==================== CAMERA, COMPASS & HUD UPDATES ====================
+    function updateCamera(dt) {
+      const st = app.state, g = st.glider, cam = app.three.camera;
+
+      if (st.mode === 'MENU') {
+        const ang = st.elapsed * 0.22;
+        _camGoal.set(g.position.x + Math.sin(ang) * 14, g.position.y + 4.5, g.position.z + Math.cos(ang) * 14);
+        _lookGoal.set(g.position.x, g.position.y + 0.4, g.position.z - 2);
+      } else if (st.mode === 'LANDED' || st.mode === 'CRASHED') {
+        const ang = g.euler.y + Math.sin(st.elapsed * 0.35) * 0.65;
+        _camGoal.set(g.position.x + Math.sin(ang) * 12.5, g.position.y + 4.6, g.position.z + Math.cos(ang) * 12.5);
+        _lookGoal.set(g.position.x, g.position.y + 0.8, g.position.z);
+      } else {
+        // Dynamic chase camera with bank lead & velocity-aligned framing
+        const leadYaw = g.euler.y + g.euler.z * 0.16;
+        const dist = 10.6 + THREE.MathUtils.clamp((st.speed - 20) / 40, 0, 1) * 2.6;
+        _camGoal.set(
+          g.position.x + Math.sin(leadYaw) * dist,
+          g.position.y + 3.4 - Math.sin(g.euler.x) * 2.6 + (ov.groundRoll ? 0.6 : 0),
+          g.position.z + Math.cos(leadYaw) * dist
+        );
+        _lookGoal.set(
+          g.position.x - Math.sin(leadYaw) * 12,
+          g.position.y + Math.sin(g.euler.x) * 5.0 + 0.8,
+          g.position.z - Math.cos(leadYaw) * 12
+        );
+      }
+
+      if (!ov.camInit) {
+        ov.camPos.copy(_camGoal);
+        ov.camLook.copy(_lookGoal);
+        ov.camInit = true;
+      } else {
+        const k = 1 - Math.exp(-7.2 * dt);
+        ov.camPos.lerp(_camGoal, k);
+        ov.camLook.lerp(_lookGoal, 1 - Math.exp(-9.5 * dt));
+      }
+
+      cam.position.copy(ov.camPos);
+
+      // Camera shake from stall buffet, scrapes, or crashes
+      const buffet = st.mode === 'PLAYING' && !ov.groundRoll ? ov.stall * 0.14 : 0;
+      const shakeAmt = ov.shake * 0.42 + buffet;
+      if (shakeAmt > 0.005) {
+        cam.position.x += (Math.random() - 0.5) * shakeAmt;
+        cam.position.y += (Math.random() - 0.5) * shakeAmt;
+        cam.position.z += (Math.random() - 0.5) * shakeAmt;
+      }
+      ov.shake = Math.max(0, ov.shake - dt * 2.2);
+
+      cam.lookAt(ov.camLook);
+
+      // Slight horizon roll feel during turns
+      if (st.mode === 'PLAYING' && !ov.groundRoll) {
+        cam.rotation.z += g.euler.z * 0.14;
+      }
+
+      // Dynamic speed + boost FOV
+      ov.fovKick = Math.max(0, ov.fovKick - dt * 14);
+      const spdFov = THREE.MathUtils.clamp((st.speed - 10) / 50, 0, 1) * 19;
+      const targetFov = 60 + spdFov + ov.fovKick;
+      if (Math.abs(targetFov - cam.fov) > 0.02) {
+        cam.fov += (targetFov - cam.fov) * Math.min(1, 6.5 * dt);
+        cam.updateProjectionMatrix();
+      }
+    }
+
+    function updateCompass() {
+      if (!dom.compassTrack) return;
+      const st = app.state, g = st.glider;
+      const track = dom.compassTrack;
+      // Rebuild lightweight marker HTML
+      let html = '<div id="ov-compass-center"></div>';
+      const fovRad = Math.PI * 0.9; // +/- 81 deg visible on compass tape
+
+      const placePct = (relAngle) => 50 + (relAngle / (fovRad * 0.5)) * 50;
+      const wrapAngle = (a) => {
+        while (a > Math.PI) a -= Math.PI * 2;
+        while (a < -Math.PI) a += Math.PI * 2;
+        return a;
+      };
+
+      // Note: yaw=0 faces -Z (North), yaw=-PI/2 faces +X (East), yaw=+PI/2 faces -X (West)
+      const cardinals = [
+        { label: 'N', yaw: 0 },
+        { label: 'E', yaw: -Math.PI * 0.5 },
+        { label: 'S', yaw: Math.PI },
+        { label: 'W', yaw: Math.PI * 0.5 }
+      ];
+      for (const c of cardinals) {
+        const rel = wrapAngle(g.euler.y - c.yaw);
+        if (Math.abs(rel) < fovRad * 0.52) {
+          html += `<span class="ov-c-mark" style="left:${placePct(rel).toFixed(1)}%">${c.label}</span>`;
+        }
+      }
+
+      // Nearby thermals (subtle cyan dots)
+      for (const th of THERMALS) {
+        const dx = th.x - g.position.x, dz = th.z - g.position.z;
+        if (dx * dx + dz * dz > 260 * 260) continue;
+        const targetYaw = Math.atan2(-dx, -dz);
+        const rel = wrapAngle(g.euler.y - targetYaw);
+        if (Math.abs(rel) < fovRad * 0.5) {
+          html += `<span class="ov-c-thermal" style="left:${placePct(rel).toFixed(1)}%"></span>`;
+        }
+      }
+
+      // Unlit beacons
+      let nearest = null, nearestDist = Infinity;
+      for (const isl of st.islands) {
+        if (!isl.hasBeacon || isl.beaconActivated) continue;
+        const dx = isl.x - g.position.x, dz = isl.z - g.position.z;
+        const d = Math.hypot(dx, dz);
+        if (d < nearestDist) { nearestDist = d; nearest = isl; }
+      }
+      for (const isl of st.islands) {
+        if (!isl.hasBeacon || isl.beaconActivated) continue;
+        const dx = isl.x - g.position.x, dz = isl.z - g.position.z;
+        const targetYaw = Math.atan2(-dx, -dz);
+        const rel = THREE.MathUtils.clamp(wrapAngle(g.euler.y - targetYaw), -fovRad * 0.48, fovRad * 0.48);
+        const cls = isl === nearest ? 'ov-c-beacon nearest' : 'ov-c-beacon';
+        html += `<span class="${cls}" style="left:${placePct(rel).toFixed(1)}%"></span>`;
+      }
+
+      track.innerHTML = html;
+
+      if (nearest) {
+        const dy = Math.round(nearest.topY - g.position.y);
+        const altStr = dy >= 0 ? `▲ +${dy}m` : `▼ ${dy}m`;
+        dom.compassInfo.innerHTML = `Nearest Beacon: <b>${Math.round(nearestDist)}m</b> · ${altStr}`;
+      } else {
+        dom.compassInfo.innerHTML = `<b>All Beacons Lit!</b> Enjoy free soaring`;
+      }
+    }
+
+    function updateOverhaulHUD() {
+      const st = app.state, g = st.glider;
+      dom.spd.textContent = Math.round(st.speed);
+      dom.alt.textContent = Math.round(g.position.y);
+      dom.fth.textContent = `${st.feathers}/${st.collectibles.length}`;
+      dom.bcn.textContent = `${st.beacons}/${st.islands.filter(i => i.hasBeacon).length}`;
+
+      if (dom.vsi) {
+        const vy = st.mode === 'PLAYING' ? g.velocity.y : 0;
+        dom.vsi.textContent = `${vy >= 0 ? '+' : ''}${vy.toFixed(1)} m/s`;
+        dom.vsi.style.color = vy > 1.2 ? '#80ffd4' : (vy < -6.5 ? '#ff8a80' : '#ffe082');
+      }
+      if (dom.spdFill) {
+        const pct = THREE.MathUtils.clamp((st.speed - 5) / (PHYS.maxAirspeed - 5) * 100, 0, 100);
+        dom.spdFill.style.width = `${pct.toFixed(1)}%`;
+        dom.spdFill.style.background = ov.stall > 0.3 ? '#ff5252' : (st.speed > 42 ? '#40c4ff' : '#ffffff');
+      }
+      if (dom.badges) {
+        const tags = [];
+        if (st.mode === 'PLAYING') {
+          if (ov.stall > 0.3 && !ov.groundRoll) tags.push('<span class="ov-badge stall">STALL</span>');
+          if (ov.groundRoll) tags.push('<span class="ov-badge roll">ROLLOUT</span>');
+          if (ov.thermalLift > 1.0) tags.push('<span class="ov-badge thermal">THERMAL ↑</span>');
+          else if (ov.ridgeLift > 0.9) tags.push('<span class="ov-badge thermal">RIDGE LIFT</span>');
+          if (ov.groundEffect > 0.2 && !ov.groundRoll) tags.push('<span class="ov-badge ge">GROUND EFFECT</span>');
+          if (input.brake && !ov.spaceLocked) tags.push('<span class="ov-badge brake">FLARE / BRAKE</span>');
+          else if (input.tuck && !ov.groundRoll) tags.push('<span class="ov-badge tuck">AERO TUCK</span>');
+        }
+        dom.badges.innerHTML = tags.join('');
+      }
+      updateCompass();
+    }
+
+    // ==================== OVERRIDE RESET & TAKEOFF (FIXES BUGS) ====================
+    const origReset = app.reset;
+    app.reset = (startPlaying = true) => {
+      origReset(startPlaying);
+      const st = app.state, g = st.glider;
+      ov.groundRoll = false;
+      ov.rollIsland = null;
+      ov.pitchRate = 0;
+      ov.rollRate = 0;
+      ov.stall = 0;
+      ov.thermalLift = 0;
+      ov.ridgeLift = 0;
+      ov.groundEffect = 0;
+      ov.scrapeCooldown = 0;
+      ov.crashCooldown = 0;
+      ov.shake = 0;
+      ov.fovKick = 0;
+      ov.camInit = false;
+      ov.spaceLocked = startPlaying && input.brake;
+
+      st.speed = PHYS.cruiseSpeed;
+      g.euler.set(-0.02, 0, 0, 'YXZ');
+      g.velocity.set(0, -0.5, -PHYS.cruiseSpeed);
+      ov.prevPos.copy(g.position);
+
+      for (let i = 0; i < st.rings.length; i++) {
+        if (ov.ringMeta[i]) { ov.ringMeta[i].cooldown = 0; ov.ringMeta[i].scored = false; }
+        st.rings[i].mesh.scale.setScalar(1);
+        styleRing(st.rings[i].mesh, 'ready');
+      }
+      for (let i = 0; i < st.collectibles.length; i++) {
+        const c = st.collectibles[i];
+        if (c.basePos) { c.pos.copy(c.basePos); c.mesh.position.copy(c.basePos); }
+      }
+      if (trailL) trailL.clear();
+      if (trailR) trailR.clear();
+    };
+
+    app.takeoff = () => {
+      audio.unlock();
+      const st = app.state, g = st.glider;
+
+      if (st.mode === 'MENU') {
+        st.mode = 'PLAYING';
+        ov.spaceLocked = true; // Fix: Space used to launch won't fire airbrake!
+        st.speed = PHYS.cruiseSpeed;
+        g.euler.set(-0.02, 0, 0, 'YXZ');
+        g.velocity.set(0, -0.4, -PHYS.cruiseSpeed);
+        ov.prevPos.copy(g.position);
+        showBanner(false);
+        audio.playLaunch();
+        return;
+      }
+
+      if (st.mode !== 'LANDED' || !st.landedIsland) return;
+
+      // Fix: Victory banner click / Space restarts cleanly instead of launching
+      const totalB = st.islands.filter(i => i.hasBeacon).length;
+      if (st.beacons >= totalB) {
+        app.reset(true);
+        audio.playLaunch();
+        return;
+      }
+
+      // Aim toward the NEAREST unlit beacon island
+      const isl = st.landedIsland;
+      let target = null, bestDist = Infinity;
+      for (const cand of st.islands) {
+        if (cand.hasBeacon && !cand.beaconActivated) {
+          const d = Math.hypot(cand.x - isl.x, cand.z - isl.z);
+          if (d < bestDist) { bestDist = d; target = cand; }
+        }
+      }
+      if (!target) target = st.islands[0];
+
+      const yaw = Math.atan2(-(target.x - isl.x), -(target.z - isl.z));
+      g.position.set(isl.x, isl.topY + 3.0, isl.z);
+      g.euler.set(0.14, yaw, 0, 'YXZ');
+      _fwd.set(0, 0, -1).applyEuler(g.euler);
+      g.velocity.copy(_fwd).multiplyScalar(30);
+      g.velocity.y = Math.max(g.velocity.y, 6.2);
+
+      st.speed = g.velocity.length();
+      st.boostLift = 6.5;
+      st.landedIsland = null;
+      st.mode = 'PLAYING';
+      ov.groundRoll = false;
+      ov.rollIsland = null;
+      ov.pitchRate = 0;
+      ov.rollRate = 0;
+      ov.spaceLocked = true; // Fix: Prevent airbrake on takeoff!
+      ov.prevPos.copy(g.position);
+      showBanner(false);
+      audio.playLaunch();
+    };
+
+    // ==================== LIFECYCLE HOOKS ====================
+    app.on('afterInit', () => {
+      buildOverhaulUI();
+      buildWorldAdditions(app.three.scene);
+
+      // Snapshot original collectible positions & initialize ring recharge metadata
+      ov.ringMeta = app.state.rings.map(() => ({ cooldown: 0, scored: false }));
+      for (const c of app.state.collectibles) c.basePos = c.pos.clone();
+
+      // Dedicated flight input listener + blur cleanup (fixes stuck keys)
+      const clearInputs = () => {
+        input.up = input.down = input.left = input.right = input.brake = input.tuck = false;
+        ov.spaceLocked = false;
+      };
+      const onKey = (down) => (e) => {
+        if (down) audio.unlock();
+        const c = e.code;
+        if (c === 'KeyW' || c === 'ArrowUp') input.up = down;
+        if (c === 'KeyS' || c === 'ArrowDown') input.down = down;
+        if (c === 'KeyA' || c === 'ArrowLeft') input.left = down;
+        if (c === 'KeyD' || c === 'ArrowRight') input.right = down;
+        if (c === 'ShiftLeft' || c === 'ShiftRight') input.tuck = down;
+        if (c === 'Space') {
+          input.brake = down;
+          if (!down) ov.spaceLocked = false;
+          if (down && app.state.mode === 'CRASHED' && ov.crashCooldown <= 0) {
+            app.reset(true);
+            ov.spaceLocked = true;
+          }
+        }
+        if (down && c === 'KeyI') {
+          ov.invertPitch = !ov.invertPitch;
+          showToast(`Pitch Controls: ${ov.invertPitch ? 'Inverted (Sim)' : 'Standard (W=Climb)'}`, 1.8);
+        }
+        if (down && c === 'KeyM') {
+          ov.muted = !ov.muted;
+          showToast(ov.muted ? 'Audio Muted' : 'Audio Unmuted', 1.5);
+        }
+      };
+      addEventListener('keydown', onKey(true));
+      addEventListener('keyup', onKey(false));
+      addEventListener('blur', clearInputs);
+      document.addEventListener('visibilitychange', () => { if (document.hidden) clearInputs(); });
+      window.addEventListener('pointerdown', () => audio.unlock(), { passive: true });
+    });
+
+    // Bypass base naive physics cleanly during PLAYING frames
+    app.on('beforeUpdate', ({ state }) => {
+      if (state.mode === 'PLAYING') {
+        ov.wasPlaying = true;
+        state.mode = '__OVERHAUL__';
+      }
+    });
+
+    // Run full overhauled simulation, animations, audio, trails, camera & HUD before render
+    app.on('afterUpdate', ({ dt, state }) => {
+      const g = state.glider;
+
+      if (ov.wasPlaying) {
+        ov.wasPlaying = false;
+        state.mode = 'PLAYING';
+
+        // Sub-stepped deterministic physics
+        const steps = Math.max(1, Math.ceil(dt / PHYS.substepMax));
+        const subDt = dt / steps;
+        for (let s = 0; s < steps; s++) {
+          if (state.mode !== 'PLAYING') break;
+          stepAerodynamics(subDt);
+        }
+
+        // Sync glider mesh + stall buffet vibration
+        g.mesh.position.copy(g.position);
+        g.mesh.rotation.copy(g.euler);
+        if (ov.stall > 0.25 && !ov.groundRoll) {
+          g.mesh.rotation.z += Math.sin(state.elapsed * 42) * ov.stall * 0.055;
+        }
+      }
+
+      if (ov.crashCooldown > 0) ov.crashCooldown = Math.max(0, ov.crashCooldown - dt);
+
+      // Animate airbrake flaps
+      const brakeTarget = (state.mode === 'PLAYING' && input.brake && !ov.spaceLocked) ? -0.68 : 0;
+      if (ov.flaps.left && ov.flaps.right) {
+        ov.flaps.left.rotation.x += (brakeTarget - ov.flaps.left.rotation.x) * Math.min(1, 14 * dt);
+        ov.flaps.right.rotation.x = ov.flaps.left.rotation.x;
+      }
+
+      // Ring recharge timers
+      for (let i = 0; i < state.rings.length; i++) {
+        const meta = ov.ringMeta[i];
+        const r = state.rings[i];
+        if (!meta || meta.cooldown <= 0) continue;
+        meta.cooldown -= dt;
+        if (meta.cooldown <= 0) {
+          meta.cooldown = 0;
+          r.used = false;
+          r.pulse = 0;
+          r.mesh.scale.setScalar(1);
+          styleRing(r.mesh, 'ready');
+        } else if (r.pulse <= 0) {
+          styleRing(r.mesh, 'recharging');
+          r.mesh.scale.setScalar(1 + 0.05 * Math.sin(state.elapsed * 4));
+        }
+      }
+
+      // Animate thermal updraft spirals
+      for (const tm of ov.thermalMeshes) {
+        for (const band of tm.bands) {
+          const p = (band.userData.phase + state.elapsed * 0.22) % 1;
+          band.position.y = p * tm.h;
+          const s = 0.72 + Math.sin(p * Math.PI) * 0.45;
+          band.scale.setScalar(s);
+        }
+      }
+
+      // Update ambient wind motes wrapped around glider
+      if (windMotes) {
+        const arr = windMotes.geometry.attributes.position.array;
+        const half = MOTE_BOX * 0.5;
+        const gx = g.position.x, gy = g.position.y, gz = g.position.z;
+        for (let i = 0; i < arr.length; i += 3) {
+          arr[i + 1] += 0.8 * dt; // subtle ambient float
+          if (arr[i]     - gx >  half) arr[i]     -= MOTE_BOX;
+          if (arr[i]     - gx < -half) arr[i]     += MOTE_BOX;
+          if (arr[i + 1] - gy >  half) arr[i + 1] -= MOTE_BOX;
+          if (arr[i + 1] - gy < -half) arr[i + 1] += MOTE_BOX;
+          if (arr[i + 2] - gz >  half) arr[i + 2] -= MOTE_BOX;
+          if (arr[i + 2] - gz < -half) arr[i + 2] += MOTE_BOX;
+        }
+        windMotes.geometry.attributes.position.needsUpdate = true;
+      }
+
+      // Update wingtip trails
+      if (trailL && trailR) {
+        if (state.mode === 'PLAYING' && !ov.groundRoll && state.speed > 14) {
+          const intensity = THREE.MathUtils.clamp((state.speed - 16) / 36 + (ov.gLoad - 1) * 0.22, 0.12, 1.0);
+          _tmp.set(-3.25, 0.08, 0.25).applyEuler(g.euler).add(g.position);
+          _tmp2.set(3.25, 0.08, 0.25).applyEuler(g.euler).add(g.position);
+          trailL.push(_tmp, 0.09 + intensity * 0.12, intensity);
+          trailR.push(_tmp2, 0.09 + intensity * 0.12, intensity);
+        } else if (state.mode !== 'PLAYING') {
+          trailL.clear();
+          trailR.clear();
+        }
+      }
+
+      if (particles) particles.update(dt);
+
+      // Toast fade
+      if (ov.toastTimer > 0) {
+        ov.toastTimer -= dt;
+        if (ov.toastTimer <= 0 && dom.toast) dom.toast.classList.remove('show');
+      }
+
+      audio.update(dt, state.mode, state.speed, ov.thermalLift + ov.ridgeLift, ov.stall, ov.groundRoll);
+      updateCamera(dt);
+      updateOverhaulHUD();
+    });
+  </script>
 </body>
 </html>
