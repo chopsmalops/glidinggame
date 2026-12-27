@@ -2642,5 +2642,748 @@
       }
     });
   </script>
+<!-- ==================== APPEND-ONLY SCENIC WORLD, CLOUD SEA & CONTACT SHADOW PATCH ==================== -->
+  <style>
+    /* Fix base CSS reset typo (* instead of -) */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+  </style>
+
+  <script type="module">
+    const app = window.GLIDER_APP;
+    if (!app) throw new Error('GLIDER_APP not found.');
+    const THREE = app.three.THREE;
+
+    // ==================== DETERMINISTIC PRNG ====================
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return () => {
+        a |= 0; a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function wrapAngle(a) {
+      while (a > Math.PI) a -= Math.PI * 2;
+      while (a < -Math.PI) a += Math.PI * 2;
+      return a;
+    }
+
+    // ==================== SCENIC PATCH STATE ====================
+    const SUN_DIR = new THREE.Vector3(0.54, 0.56, 0.63).normalize();
+    const scenic = {
+      skyDome: null,
+      cloudSeaMat: null,
+      cloudPuffs: null,
+      cloudPuffData: [],
+      highClouds: null,
+      highCloudData: [],
+      waterfallTex: null,
+      mistRings: [],
+      satellites: [],
+      shadowMesh: null,
+      shadowMat: null,
+      dummy: new THREE.Object3D()
+    };
+
+    // ==================== PROCEDURAL TEXTURES ====================
+    function createWaterfallTexture() {
+      const c = document.createElement('canvas');
+      c.width = 128; c.height = 256;
+      const ctx = c.getContext('2d');
+
+      const grad = ctx.createLinearGradient(0, 0, 128, 0);
+      grad.addColorStop(0.0, 'rgba(215, 250, 255, 0.25)');
+      grad.addColorStop(0.18, 'rgba(92, 214, 245, 0.88)');
+      grad.addColorStop(0.5, 'rgba(135, 232, 255, 0.94)');
+      grad.addColorStop(0.82, 'rgba(92, 214, 245, 0.88)');
+      grad.addColorStop(1.0, 'rgba(215, 250, 255, 0.25)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 128, 256);
+
+      // Seamless vertical foam streaks
+      const rng = mulberry32(4049);
+      for (let i = 0; i < 48; i++) {
+        const x = 10 + rng() * 108;
+        const y = rng() * 256;
+        const w = 2 + rng() * 7;
+        const h = 22 + rng() * 58;
+        const alpha = 0.25 + rng() * 0.45;
+        ctx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(2)})`;
+        ctx.fillRect(x, y, w, h);
+        if (y + h > 256) ctx.fillRect(x, y - 256, w, h);
+      }
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(1, 3.2);
+      return tex;
+    }
+
+    function createGliderShadowTexture() {
+      const c = document.createElement('canvas');
+      c.width = 256; c.height = 256;
+      const ctx = c.getContext('2d');
+
+      // Soft ambient oval halo
+      const rad = ctx.createRadialGradient(128, 128, 8, 128, 128, 118);
+      rad.addColorStop(0, 'rgba(10, 22, 18, 0.45)');
+      rad.addColorStop(0.55, 'rgba(10, 22, 18, 0.16)');
+      rad.addColorStop(1, 'rgba(10, 22, 18, 0.0)');
+      ctx.fillStyle = rad;
+      ctx.fillRect(0, 0, 256, 256);
+
+      // Soft glider silhouette pointing UP (-Z when rotated onto XZ plane)
+      ctx.save();
+      ctx.filter = 'blur(9px)';
+      ctx.fillStyle = 'rgba(8, 18, 14, 0.82)';
+
+      // Fuselage
+      ctx.beginPath();
+      ctx.ellipse(128, 128, 13, 72, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Swept wings
+      ctx.beginPath();
+      ctx.moveTo(128, 92);
+      ctx.lineTo(234, 126);
+      ctx.lineTo(226, 152);
+      ctx.lineTo(128, 134);
+      ctx.lineTo(30, 152);
+      ctx.lineTo(22, 126);
+      ctx.closePath();
+      ctx.fill();
+
+      // Tailplane
+      ctx.beginPath();
+      ctx.ellipse(128, 188, 38, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    // ==================== 1. SKY DOME & LIGHTING OVERRIDE ====================
+    app.factories.createEnvironment = (scene) => {
+      const skyHex = app.config.skyColor;
+      scene.background = new THREE.Color(skyHex);
+      scene.fog = new THREE.Fog(0xbfe4f7, 115, 560);
+
+      // Richer 3-point atmospheric lighting
+      const hemi = new THREE.HemisphereLight(0xdff4ff, 0x5c7c58, 0.92);
+      const sun = new THREE.DirectionalLight(0xfff5dc, 1.3);
+      sun.position.copy(SUN_DIR).multiplyScalar(220);
+      const rim = new THREE.DirectionalLight(0x9ad8ff, 0.35);
+      rim.position.set(-140, -60, -120);
+      scene.add(hemi, sun, rim);
+
+      // Gradient Sky Dome + Procedural Sun Disc & Corona
+      const skyMat = new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        depthWrite: false,
+        fog: false,
+        uniforms: {
+          uSunDir:      { value: SUN_DIR.clone() },
+          uZenithColor: { value: new THREE.Color(0x1f6fc4) },
+          uMidColor:    { value: new THREE.Color(0x6bb7eb) },
+          uHorizonColor:{ value: new THREE.Color(0xdcf1ff) },
+          uNadirColor:  { value: new THREE.Color(0x9ec9e6) },
+          uSunColor:    { value: new THREE.Color(0xfff6d6) }
+        },
+        vertexShader: `
+          varying vec3 vWorldDir;
+          void main() {
+            vWorldDir = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uSunDir;
+          uniform vec3 uZenithColor;
+          uniform vec3 uMidColor;
+          uniform vec3 uHorizonColor;
+          uniform vec3 uNadirColor;
+          uniform vec3 uSunColor;
+          varying vec3 vWorldDir;
+
+          void main() {
+            vec3 dir = normalize(vWorldDir);
+            float h = dir.y;
+
+            // Smooth atmospheric gradient from nadir -> horizon -> zenith
+            vec3 col;
+            if (h >= 0.0) {
+              float tMid = smoothstep(0.0, 0.24, h);
+              float tZen = smoothstep(0.18, 0.85, h);
+              col = mix(uHorizonColor, uMidColor, tMid);
+              col = mix(col, uZenithColor, tZen);
+            } else {
+              col = mix(uHorizonColor, uNadirColor, smoothstep(0.0, -0.35, h));
+            }
+
+            // Warm horizon scatter toward sun
+            float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+            float warmGlow = pow(sunDot, 5.0) * 0.24 * (1.0 - smoothstep(0.1, 0.7, abs(h)));
+            float corona = pow(sunDot, 48.0) * 0.45;
+            float disc = smoothstep(0.9982, 0.9993, sunDot) * 1.15;
+
+            col += uSunColor * (warmGlow + corona + disc);
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `
+      });
+
+      const dome = new THREE.Mesh(new THREE.SphereGeometry(780, 32, 20), skyMat);
+      dome.frustumCulled = false;
+      dome.renderOrder = -10;
+      scene.add(dome);
+      scenic.skyDome = dome;
+    };
+
+    // ==================== 2. SCULPTED ISLANDS & WATERFALLS OVERRIDE ====================
+    function buildWaterfall(spec, angle) {
+      const grp = new THREE.Group();
+      const dropH = Math.max(48, spec.y - app.config.cloudFloor + 10);
+      const width = 2.4 + Math.max(0, spec.radius - 14) * 0.22;
+
+      if (!scenic.waterfallTex) scenic.waterfallTex = createWaterfallTexture();
+
+      // Parabolic falling water sheet
+      const geo = new THREE.PlaneGeometry(width, dropH, 6, 22);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const vx = pos.getX(i);
+        const vy = pos.getY(i);
+        const t = (dropH * 0.5 - vy) / dropH; // 0 at lip, 1 at cloud floor
+        const flare = 1 + t * 0.52;
+        const outward = Math.pow(t, 0.42) * 4.4;
+        const archCurve = Math.cos((vx / (width * 0.5)) * 1.1) * 0.28;
+        pos.setXYZ(i, vx * flare, -t * dropH, outward + archCurve);
+      }
+      geo.computeVertexNormals();
+
+      const wfMat = new THREE.MeshBasicMaterial({
+        map: scenic.waterfallTex,
+        transparent: true,
+        opacity: 0.86,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      });
+
+      const sheet = new THREE.Mesh(geo, wfMat);
+      const lipR = spec.radius - 0.55;
+      sheet.position.set(Math.cos(angle) * lipR, 0.04, Math.sin(angle) * lipR);
+      sheet.rotation.y = Math.atan2(Math.cos(angle), Math.sin(angle));
+      grp.add(sheet);
+
+      // Small glowing turquoise spring pool at the island rim
+      const poolGeo = new THREE.CylinderGeometry(width * 0.78, width * 0.78, 0.12, 14);
+      const poolMat = new THREE.MeshLambertMaterial({
+        color: 0x4dd0e1, emissive: 0x0d4f5c, transparent: true, opacity: 0.9
+      });
+      const pool = new THREE.Mesh(poolGeo, poolMat);
+      pool.position.set(Math.cos(angle) * (spec.radius - 2.1), 0.03, Math.sin(angle) * (spec.radius - 2.1));
+      grp.add(pool);
+
+      // Animated spray rings at lip & plunge zone
+      const mistMat = new THREE.MeshBasicMaterial({
+        color: 0xeefcff, transparent: true, opacity: 0.36, depthWrite: false
+      });
+      for (let m = 0; m < 2; m++) {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(width * (0.45 + m * 0.25), 0.38, 6, 14), mistMat);
+        ring.rotation.x = Math.PI * 0.5;
+        const baseY = m === 0 ? -0.35 : -dropH + 9;
+        const outR = spec.radius + (m === 0 ? 0.6 : 3.8);
+        ring.position.set(Math.cos(angle) * outR, baseY, Math.sin(angle) * outR);
+        ring.userData = { baseY, phase: m * 1.9 + spec.id * 0.7 };
+        grp.add(ring);
+        scenic.mistRings.push(ring);
+      }
+
+      return grp;
+    }
+
+    app.factories.createIsland = (spec) => {
+      const rng = mulberry32(1013 + spec.id * 7919);
+      const group = new THREE.Group();
+      group.position.set(spec.x, spec.y, spec.z);
+
+      // Grassy plateau cap with subtle vertex color variation
+      const topGeo = new THREE.CylinderGeometry(spec.radius, spec.radius * 0.97, 2.2, 18, 1);
+      const topPos = topGeo.attributes.position;
+      const topCols = new Float32Array(topPos.count * 3);
+      const cA = new THREE.Color(0x5fa94e);
+      const cB = new THREE.Color(0x74be56);
+      const cRim = new THREE.Color(0x4f8c42);
+      const tmpC = new THREE.Color();
+
+      for (let i = 0; i < topPos.count; i++) {
+        const vx = topPos.getX(i), vy = topPos.getY(i), vz = topPos.getZ(i);
+        const r = Math.hypot(vx, vz) / spec.radius;
+        // Keep top face completely flat for clean landing physics, jitter bottom lip slightly
+        if (vy < 0) {
+          const jitter = 0.94 + rng() * 0.1;
+          topPos.setX(i, vx * jitter);
+          topPos.setZ(i, vz * jitter);
+        }
+        tmpC.copy(cA).lerp(cB, rng() * 0.65).lerp(cRim, r * 0.32);
+        topCols[i * 3] = tmpC.r; topCols[i * 3 + 1] = tmpC.g; topCols[i * 3 + 2] = tmpC.b;
+      }
+      topGeo.setAttribute('color', new THREE.BufferAttribute(topCols, 3));
+      topGeo.computeVertexNormals();
+
+      const top = new THREE.Mesh(
+        topGeo,
+        new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true })
+      );
+      top.position.y = -1.1;
+
+      // Sculpted low-poly stratified cliff underside
+      const rockGeo = new THREE.ConeGeometry(spec.radius * 0.96, spec.height, 12, 4);
+      const rPos = rockGeo.attributes.position;
+      const rCols = new Float32Array(rPos.count * 3);
+      const rockTop = new THREE.Color(0x9a826c);
+      const rockMid = new THREE.Color(0x7b6a5c);
+      const rockBot = new THREE.Color(0x575258);
+
+      // Quantize jitter by angle+height so seams stay watertight
+      const seamNoise = new Map();
+      for (let i = 0; i < rPos.count; i++) {
+        const vx = rPos.getX(i), vy = rPos.getY(i), vz = rPos.getZ(i);
+        const hNorm = (vy + spec.height * 0.5) / spec.height; // 0 at base (top after flip), 1 at tip
+        const key = `${Math.round(Math.atan2(vz, vx) * 10)}_${Math.round(vy * 2)}`;
+        let n = seamNoise.get(key);
+        if (n === undefined) { n = (rng() - 0.5) * 0.24; seamNoise.set(key, n); }
+        const radialScale = 1 + n * (1 - hNorm * 0.5);
+        rPos.setX(i, vx * radialScale);
+        rPos.setZ(i, vz * radialScale);
+
+        tmpC.copy(rockTop).lerp(rockMid, Math.min(1, hNorm * 1.4)).lerp(rockBot, Math.max(0, hNorm * 1.4 - 0.55));
+        tmpC.offsetHSL(0, 0, n * 0.14);
+        rCols[i * 3] = tmpC.r; rCols[i * 3 + 1] = tmpC.g; rCols[i * 3 + 2] = tmpC.b;
+      }
+      rockGeo.setAttribute('color', new THREE.BufferAttribute(rCols, 3));
+      rockGeo.computeVertexNormals();
+
+      const rock = new THREE.Mesh(
+        rockGeo,
+        new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true })
+      );
+      rock.rotation.x = Math.PI;
+      rock.position.y = -2.2 - spec.height * 0.5;
+      group.add(top, rock);
+
+      // Floating satellite rock shards hovering around lower cliffs
+      const shardMat = new THREE.MeshLambertMaterial({ color: 0x7e6d5e, flatShading: true });
+      const shardCount = 2 + (spec.id % 2);
+      for (let s = 0; s < shardCount; s++) {
+        const ang = rng() * Math.PI * 2;
+        const dist = spec.radius * (0.95 + rng() * 0.45);
+        const sy = -5 - rng() * (spec.height * 0.65);
+        const shard = new THREE.Mesh(new THREE.DodecahedronGeometry(1.1 + rng() * 1.4, 0), shardMat);
+        shard.scale.set(1, 1.3 + rng() * 0.6, 0.85);
+        shard.position.set(Math.cos(ang) * dist, sy, Math.sin(ang) * dist);
+        shard.rotation.set(rng() * 3, rng() * 3, rng() * 3);
+        shard.userData = { baseY: sy, phase: rng() * Math.PI * 2, amp: 0.4 + rng() * 0.55 };
+        group.add(shard);
+        scenic.satellites.push(shard);
+      }
+
+      // Deterministic waterfalls on most islands (keeps center landing zone clear)
+      let waterfallAngle = null;
+      if (spec.id !== 5 && (spec.id % 2 === 0 || spec.id === 1 || spec.id === 3)) {
+        waterfallAngle = (spec.id * 1.7 + 0.65) % (Math.PI * 2);
+        group.add(buildWaterfall(spec, waterfallAngle));
+      }
+
+      group.userData.waterfallAngle = waterfallAngle;
+      return { group, topY: spec.y, radius: spec.radius };
+    };
+
+    // ==================== 3. CLOUD SEA AT Y = -40 & HIGH CLOUDS ====================
+    function buildCloudSea(scene) {
+      const floorY = app.config.cloudFloor; // -40
+
+      // Undulating horizon-blended cloud sea deck
+      const seaGeo = new THREE.PlaneGeometry(1550, 1550, 56, 56);
+      seaGeo.rotateX(-Math.PI * 0.5);
+
+      const seaMat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: true,
+        uniforms: {
+          uTime:      { value: 0 },
+          uTopColor:  { value: new THREE.Color(0xf8fcff) },
+          uLowColor:  { value: new THREE.Color(0xc2dcf0) },
+          uFogColor:  { value: new THREE.Color(0xcde8f9) }
+        },
+        vertexShader: `
+          uniform float uTime;
+          varying float vWave;
+          varying float vDist;
+          void main() {
+            vec3 p = position;
+            float w1 = sin(p.x * 0.017 + uTime * 0.22) * cos(p.z * 0.015 - uTime * 0.16);
+            float w2 = sin((p.x + p.z) * 0.031 - uTime * 0.28) * 0.5;
+            vWave = (w1 + w2) * 0.5 + 0.5;
+            p.y += (w1 * 2.2 + w2 * 1.4);
+            vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
+            vDist = length(mvPos.xyz);
+            gl_Position = projectionMatrix * mvPos;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uTopColor;
+          uniform vec3 uLowColor;
+          uniform vec3 uFogColor;
+          varying float vWave;
+          varying float vDist;
+          void main() {
+            vec3 col = mix(uLowColor, uTopColor, smoothstep(0.18, 0.88, vWave));
+            float fogAmt = smoothstep(230.0, 620.0, vDist);
+            col = mix(col, uFogColor, fogAmt);
+            float alpha = 1.0 - smoothstep(540.0, 740.0, vDist);
+            gl_FragColor = vec4(col, alpha);
+          }
+        `
+      });
+
+      const seaMesh = new THREE.Mesh(seaGeo, seaMat);
+      seaMesh.position.set(0, floorY - 2.6, -150);
+      scene.add(seaMesh);
+      scenic.cloudSeaMat = seaMat;
+
+      // 3D billowing cloud mounds floating right on the cloud sea (1 draw call)
+      const rng = mulberry32(9901);
+      const puffCount = 220;
+      const puffGeo = new THREE.IcosahedronGeometry(1, 1);
+      const puffMat = new THREE.MeshLambertMaterial({
+        color: 0xffffff, flatShading: true, transparent: true, opacity: 0.9
+      });
+      const puffs = new THREE.InstancedMesh(puffGeo, puffMat, puffCount);
+      const cWarm = new THREE.Color(0xffffff);
+      const cCool = new THREE.Color(0xdceeff);
+      const cTmp = new THREE.Color();
+
+      for (let i = 0; i < puffCount; i++) {
+        const angle = rng() * Math.PI * 2;
+        const radius = 25 + Math.sqrt(rng()) * 440;
+        const x = Math.cos(angle) * radius;
+        const z = -150 + Math.sin(angle) * radius;
+        const y = floorY - 1.8 + rng() * 3.8;
+        const sx = 12 + rng() * 24;
+        const sy = 3.2 + rng() * 5.2;
+        const sz = 11 + rng() * 22;
+        const ry = rng() * Math.PI;
+        const phase = rng() * Math.PI * 2;
+        const speed = 1.2 + rng() * 1.8;
+
+        scenic.cloudPuffData.push({ x, y, z, sx, sy, sz, ry, phase, speed });
+        scenic.dummy.position.set(x, y, z);
+        scenic.dummy.rotation.set(0, ry, 0);
+        scenic.dummy.scale.set(sx, sy, sz);
+        scenic.dummy.updateMatrix();
+        puffs.setMatrixAt(i, scenic.dummy.matrix);
+        puffs.setColorAt(i, cTmp.copy(cCool).lerp(cWarm, 0.45 + rng() * 0.55));
+      }
+      puffs.instanceMatrix.needsUpdate = true;
+      puffs.instanceColor.needsUpdate = true;
+      scene.add(puffs);
+      scenic.cloudPuffs = puffs;
+
+      // High-altitude sunlit cumulus clusters overhead (1 draw call)
+      const hiCount = 64;
+      const hiMat = new THREE.MeshLambertMaterial({
+        color: 0xffffff, flatShading: true, transparent: true, opacity: 0.84
+      });
+      const hiClouds = new THREE.InstancedMesh(puffGeo, hiMat, hiCount);
+      for (let i = 0; i < hiCount; i++) {
+        const cx = (rng() - 0.5) * 760;
+        const cy = 105 + rng() * 60;
+        const cz = -160 + (rng() - 0.5) * 760;
+        const sx = 16 + rng() * 26;
+        const sy = 5 + rng() * 7;
+        const sz = 12 + rng() * 20;
+        scenic.highCloudData.push({ x: cx, y: cy, z: cz, sx, sy, sz, ry: rng() * Math.PI, drift: 1.5 + rng() * 2.2 });
+        scenic.dummy.position.set(cx, cy, cz);
+        scenic.dummy.rotation.set(0, scenic.highCloudData[i].ry, 0);
+        scenic.dummy.scale.set(sx, sy, sz);
+        scenic.dummy.updateMatrix();
+        hiClouds.setMatrixAt(i, scenic.dummy.matrix);
+      }
+      hiClouds.instanceMatrix.needsUpdate = true;
+      scene.add(hiClouds);
+      scenic.highClouds = hiClouds;
+    }
+
+    // ==================== 4. INSTANCED ISLAND TREES & BOULDERS ====================
+    function buildIslandFoliage(scene) {
+      const rng = mulberry32(2026);
+      const trunks = [];
+      const canopies = [];
+      const rocks = [];
+
+      for (const isl of app.state.islands) {
+        const wfAngle = isl.group?.userData?.waterfallAngle;
+        // 2 scenic groves per island placed strictly near the rim (landing zone stays open!)
+        const groveBase = rng() * Math.PI * 2;
+        const groveAngles = [groveBase, groveBase + 2.15 + rng() * 0.7];
+
+        for (const baseAng of groveAngles) {
+          const treesInGrove = 3 + Math.floor(rng() * 3);
+          for (let t = 0; t < treesInGrove; t++) {
+            const ang = baseAng + (rng() - 0.5) * 0.85;
+            if (wfAngle !== null && wfAngle !== undefined && Math.abs(wrapAngle(ang - wfAngle)) < 0.42) continue;
+
+            const r = isl.radius * (0.74 + rng() * 0.16);
+            const x = isl.x + Math.cos(ang) * r;
+            const z = isl.z + Math.sin(ang) * r;
+            const s = 0.75 + rng() * 0.65;
+            const y = isl.topY;
+
+            trunks.push({ x, y: y + 0.9 * s, z, sx: 0.32 * s, sy: 1.8 * s, sz: 0.32 * s, ry: rng() * Math.PI });
+
+            // 2-tier stylized low-poly pine crown
+            const tint = rng();
+            canopies.push({ x, y: y + 2.25 * s, z, sx: 1.45 * s, sy: 2.3 * s, sz: 1.45 * s, ry: rng() * Math.PI, tint });
+            canopies.push({ x, y: y + 3.45 * s, z, sx: 1.02 * s, sy: 1.9 * s, sz: 1.02 * s, ry: rng() * Math.PI, tint: Math.min(1, tint + 0.2) });
+          }
+        }
+
+        // Rim boulders & moss stones
+        const rockCount = 5 + Math.floor(rng() * 4);
+        for (let k = 0; k < rockCount; k++) {
+          const ang = rng() * Math.PI * 2;
+          if (wfAngle !== null && wfAngle !== undefined && Math.abs(wrapAngle(ang - wfAngle)) < 0.25) continue;
+          const r = isl.radius * (0.76 + rng() * 0.17);
+          const x = isl.x + Math.cos(ang) * r;
+          const z = isl.z + Math.sin(ang) * r;
+          const s = 0.55 + rng() * 0.95;
+          rocks.push({
+            x, y: isl.topY + s * 0.32, z,
+            sx: s * (0.9 + rng() * 0.5),
+            sy: s * (0.55 + rng() * 0.4),
+            sz: s * (0.85 + rng() * 0.5),
+            rx: rng() * 2, ry: rng() * 3, rz: rng() * 2,
+            tint: rng()
+          });
+        }
+      }
+
+      const d = scenic.dummy;
+      const cTmp = new THREE.Color();
+
+      // Instanced Trunks
+      if (trunks.length) {
+        const trunkMesh = new THREE.InstancedMesh(
+          new THREE.CylinderGeometry(0.65, 1.0, 1, 6),
+          new THREE.MeshLambertMaterial({ color: 0x6d4c3d, flatShading: true }),
+          trunks.length
+        );
+        trunks.forEach((tr, i) => {
+          d.position.set(tr.x, tr.y, tr.z);
+          d.rotation.set(0, tr.ry, 0);
+          d.scale.set(tr.sx, tr.sy, tr.sz);
+          d.updateMatrix();
+          trunkMesh.setMatrixAt(i, d.matrix);
+        });
+        trunkMesh.instanceMatrix.needsUpdate = true;
+        scene.add(trunkMesh);
+      }
+
+      // Instanced Pine Canopies
+      if (canopies.length) {
+        const leafMesh = new THREE.InstancedMesh(
+          new THREE.ConeGeometry(1, 1, 7),
+          new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true }),
+          canopies.length
+        );
+        const pineDark = new THREE.Color(0x2e6b3e);
+        const pineBright = new THREE.Color(0x4c9a52);
+        canopies.forEach((cn, i) => {
+          d.position.set(cn.x, cn.y, cn.z);
+          d.rotation.set(0, cn.ry, 0);
+          d.scale.set(cn.sx, cn.sy, cn.sz);
+          d.updateMatrix();
+          leafMesh.setMatrixAt(i, d.matrix);
+          leafMesh.setColorAt(i, cTmp.copy(pineDark).lerp(pineBright, cn.tint));
+        });
+        leafMesh.instanceMatrix.needsUpdate = true;
+        leafMesh.instanceColor.needsUpdate = true;
+        scene.add(leafMesh);
+      }
+
+      // Instanced Rim Boulders
+      if (rocks.length) {
+        const rockMesh = new THREE.InstancedMesh(
+          new THREE.DodecahedronGeometry(1, 0),
+          new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true }),
+          rocks.length
+        );
+        const stoneA = new THREE.Color(0x7c7a74);
+        const stoneB = new THREE.Color(0x9b9282);
+        rocks.forEach((rk, i) => {
+          d.position.set(rk.x, rk.y, rk.z);
+          d.rotation.set(rk.rx, rk.ry, rk.rz);
+          d.scale.set(rk.sx, rk.sy, rk.sz);
+          d.updateMatrix();
+          rockMesh.setMatrixAt(i, d.matrix);
+          rockMesh.setColorAt(i, cTmp.copy(stoneA).lerp(stoneB, rk.tint));
+        });
+        rockMesh.instanceMatrix.needsUpdate = true;
+        rockMesh.instanceColor.needsUpdate = true;
+        scene.add(rockMesh);
+      }
+    }
+
+    // ==================== 5. GROUND CONTACT SHADOW UNDER GLIDER ====================
+    function buildContactShadow(scene) {
+      const geo = new THREE.PlaneGeometry(1, 1);
+      geo.rotateX(-Math.PI * 0.5); // Bake horizontal orientation; nose points -Z
+
+      const mat = new THREE.MeshBasicMaterial({
+        map: createGliderShadowTexture(),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.visible = false;
+      mesh.renderOrder = 3;
+      scene.add(mesh);
+      scenic.shadowMesh = mesh;
+      scenic.shadowMat = mat;
+    }
+
+    function updateContactShadow() {
+      const mesh = scenic.shadowMesh;
+      if (!mesh) return;
+      const g = app.state.glider;
+      const gx = g.position.x, gy = g.position.y, gz = g.position.z;
+
+      let bestIsl = null;
+      let bestH = Infinity;
+      let bestHoriz = Infinity;
+
+      for (const isl of app.state.islands) {
+        const h = gy - isl.topY;
+        if (h < -0.6 || h > 48) continue;
+        const horiz = Math.hypot(gx - isl.x, gz - isl.z);
+        if (horiz <= isl.radius + 1.2 && h < bestH) {
+          bestH = h;
+          bestIsl = isl;
+          bestHoriz = horiz;
+        }
+      }
+
+      if (!bestIsl) {
+        mesh.visible = false;
+        return;
+      }
+
+      const hClamped = Math.max(0, bestH);
+      // Lift slightly above beacon pad when flying directly over center pad
+      const padClear = (bestIsl.hasBeacon && bestHoriz < 5.1) ? 0.31 : 0.08;
+      mesh.position.set(gx, bestIsl.topY + padClear, gz);
+      mesh.rotation.set(0, g.euler.y, 0);
+
+      // Spread softer & wider with height; foreshorten wingspan when banked
+      const heightSpread = 1 + hClamped * 0.036;
+      const bankSquash = 0.35 + 0.65 * Math.abs(Math.cos(g.euler.z));
+      const pitchSquash = 0.5 + 0.5 * Math.abs(Math.cos(g.euler.x));
+      mesh.scale.set(6.8 * heightSpread * bankSquash, 1, 4.4 * heightSpread * pitchSquash);
+
+      // Fade cleanly by altitude and at the island cliff edge
+      const altFade = Math.pow(THREE.MathUtils.clamp(1 - hClamped / 46, 0, 1), 1.45);
+      const edgeFade = THREE.MathUtils.clamp((bestIsl.radius + 1.0 - bestHoriz) / 2.6, 0, 1);
+      const opacity = 0.64 * altFade * edgeFade;
+
+      scenic.shadowMat.opacity = opacity;
+      mesh.visible = opacity > 0.01;
+    }
+
+    // ==================== LIFECYCLE HOOKS ====================
+    app.on('afterInit', () => {
+      const scene = app.three.scene;
+      buildCloudSea(scene);
+      buildIslandFoliage(scene);
+      buildContactShadow(scene);
+    });
+
+    app.on('afterUpdate', ({ dt, state }) => {
+      const t = state.elapsed;
+
+      // Keep sky dome centered on active camera (works with Chase, Cockpit & Cinematic)
+      if (scenic.skyDome && app.three.camera) {
+        scenic.skyDome.position.copy(app.three.camera.position);
+      }
+
+      // Animate undulating cloud sea shader
+      if (scenic.cloudSeaMat) {
+        scenic.cloudSeaMat.uniforms.uTime.value = t;
+      }
+
+      // Gentle cloud puff bob & drift
+      if (scenic.cloudPuffs) {
+        const d = scenic.dummy;
+        const arr = scenic.cloudPuffData;
+        for (let i = 0; i < arr.length; i++) {
+          const p = arr[i];
+          p.x += p.speed * dt;
+          if (p.x > 460) p.x = -460;
+          d.position.set(p.x, p.y + Math.sin(t * 0.55 + p.phase) * 0.85, p.z);
+          d.rotation.set(0, p.ry, 0);
+          d.scale.set(p.sx, p.sy, p.sz);
+          d.updateMatrix();
+          scenic.cloudPuffs.setMatrixAt(i, d.matrix);
+        }
+        scenic.cloudPuffs.instanceMatrix.needsUpdate = true;
+      }
+
+      // Drift high-altitude clouds
+      if (scenic.highClouds) {
+        const d = scenic.dummy;
+        const arr = scenic.highCloudData;
+        for (let i = 0; i < arr.length; i++) {
+          const c = arr[i];
+          c.x += c.drift * dt;
+          if (c.x > 420) c.x = -420;
+          d.position.set(c.x, c.y, c.z);
+          d.rotation.set(0, c.ry, 0);
+          d.scale.set(c.sx, c.sy, c.sz);
+          d.updateMatrix();
+          scenic.highClouds.setMatrixAt(i, d.matrix);
+        }
+        scenic.highClouds.instanceMatrix.needsUpdate = true;
+      }
+
+      // Scroll waterfall foam & animate spray rings
+      if (scenic.waterfallTex) {
+        scenic.waterfallTex.offset.y += dt * 1.45;
+      }
+      for (let i = 0; i < scenic.mistRings.length; i++) {
+        const r = scenic.mistRings[i];
+        const wave = (t * 0.85 + r.userData.phase) % 1;
+        r.position.y = r.userData.baseY + wave * 1.4;
+        r.scale.setScalar(0.85 + wave * 0.55);
+      }
+
+      // Bob floating satellite rock shards
+      for (let i = 0; i < scenic.satellites.length; i++) {
+        const s = scenic.satellites[i];
+        s.position.y = s.userData.baseY + Math.sin(t * 1.1 + s.userData.phase) * s.userData.amp;
+      }
+
+      updateContactShadow();
+    });
+  </script>
 </body>
 </html>
